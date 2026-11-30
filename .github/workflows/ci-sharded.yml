@@ -151,7 +151,7 @@ jobs:
           key: supabase-images-${{ runner.os }}-${{ hashFiles('supabase/config.toml', 'package-lock.json') }}
       - run: docker load -i ~/supabase-images.tar
         if: steps.supabase-cache.outputs.cache-hit == 'true'
-      - uses: supabase/setup-cli@45a513f8c64c0bc8e0e3dfe572b5c95be85f6359 # v3
+      - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3
       - run: supabase start
       - name: Save Supabase images for the cache
         if: steps.supabase-cache.outputs.cache-hit != 'true'

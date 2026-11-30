@@ -58,7 +58,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - uses: supabase/setup-cli@46f7f98c7f948ad727d22c1e67fab04c223a0520 # v3
+      - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3
       - run: supabase start
       - run: supabase db reset
       - run: npm run db:drift
@@ -77,7 +77,7 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
-      - uses: supabase/setup-cli@45a513f8c64c0bc8e0e3dfe572b5c95be85f6359 # v3
+      - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3
       - run: supabase start
       - run: npm run test:integration
       - run: supabase stop
@@ -88,7 +88,7 @@ jobs:
           node-version: 20
           cache: npm
       - run: npm ci
-      - uses: supabase/setup-cli@45a513f8c64c0bc8e0e3dfe572b5c95be85f6359 # v3
+      - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3
       - run: supabase start
       - run: supabase db reset
       - run: npm run build
@@ -101,7 +101,7 @@ jobs:
         if: always()
 
       - run: npm ci
-      - uses: supabase/setup-cli@45a513f8c64c0bc8e0e3dfe572b5c95be85f6359 # v3
+      - uses: supabase/setup-cli@689adcfb80d947100a1eab127289b97d1fb07b13 # v3
       - run: supabase start
       - run: npx playwright install --with-deps chromium
       - run: npm run test:e2e -- ${{ steps.impact.outputs.playwright_args }}
