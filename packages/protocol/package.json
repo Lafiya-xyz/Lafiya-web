@@ -52,7 +52,7 @@
     "vitest": "^2.0.0"
   },
   "dependencies": {
-    "libphonenumber-js": "^1.11.0"
+    "libphonenumber-js": "^1.13.17"
   },
   "publishConfig": {
     "access": "public",
