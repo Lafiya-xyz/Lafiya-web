@@ -8,6 +8,8 @@ import type {
   ContractGovernanceStore,
   ContractTrustStatus,
   FinalizedAttestationEvent,
+  TtlExtensionFeeObservation,
+  TtlExtensionFeeStore,
   VerificationEvidenceStore,
 } from "./types";
 
@@ -165,5 +167,57 @@ export class SupabaseContractGovernanceStore implements ContractGovernanceStore 
         { onConflict: "stream" },
       );
     assertNoError(error, "save contract admin checkpoint");
+  }
+}
+
+/**
+ * Database adapter for Soroban storage-rent / TTL-extension fee observations.
+ * Feeds the live actual-vs-forecast comparison and the 30-day burn budget alert.
+ */
+export class SupabaseTtlExtensionFeeStore implements TtlExtensionFeeStore {
+  constructor(
+    private readonly client: SupabaseClient<Database> = createWorkloadClient(
+      "verification_indexer",
+    ),
+  ) {}
+
+  async recordObservation(observation: TtlExtensionFeeObservation): Promise<void> {
+    const { error } = await this.client
+      .from("ttl_extension_fee_observations")
+      .upsert(
+        {
+          event_id: observation.eventId,
+          contract_id: observation.contractId,
+          entry_key: observation.entryKey,
+          strategy: observation.strategy,
+          fee_stroops: observation.feeStroops,
+          extended_ledgers: observation.extendedLedgers,
+          entry_bytes: observation.entryBytes ?? null,
+          ledger_sequence: observation.ledgerSequence,
+          transaction_hash: observation.transactionHash,
+          observed_at: observation.observedAt,
+        },
+        { onConflict: "event_id", ignoreDuplicates: true },
+      );
+    assertNoError(error, "record ttl extension fee observation");
+  }
+
+  async recordMonthlyAggregate(
+    month: string,
+    totalFeeStroops: number,
+    observationCount: number,
+  ): Promise<void> {
+    const { error } = await this.client
+      .from("ttl_extension_fee_monthly")
+      .upsert(
+        {
+          month,
+          total_fee_stroops: totalFeeStroops,
+          observation_count: observationCount,
+          updated_at: new Date().toISOString(),
+        },
+        { onConflict: "month" },
+      );
+    assertNoError(error, "record ttl extension fee monthly aggregate");
   }
 }

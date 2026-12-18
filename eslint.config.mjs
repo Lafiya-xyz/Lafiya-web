@@ -57,6 +57,29 @@ const eslintConfig = defineConfig([
     },
   },
   {
+    // Issue #1055: freshness and expiry decisions must go through the Clock
+    // abstraction so ledger close time, server time and Postgres now() can be
+    // reconciled with an explicit skew budget. Raw Date.now() calls in these
+    // modules bypass that authority and cause UI/audit disagreement.
+    files: ["lib/attestation/**/*.{ts,tsx,js,jsx,mjs,cjs}", "lib/stellar/**/*.{ts,tsx,js,jsx,mjs,cjs}"],
+    ignores: ["**/*.test.{ts,tsx}", "**/*.spec.{ts,tsx}"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "CallExpression[callee.object.name='Date'][callee.property.name='now']",
+          message:
+            "Do not call Date.now() directly (Issue #1055). Use the Clock abstraction so freshness/expiry decisions share one time authority.",
+        },
+        {
+          selector: "NewExpression[callee.name='Date'][arguments.length=0]",
+          message:
+            "Do not construct a bare new Date() for time reads (Issue #1055). Use the Clock abstraction.",
+        },
+      ],
+    },
+  },
+  {
     // Issue #880: keep @stellar/stellar-sdk out of the public card hot path.
     // The card route uses the minimal codec in lib/stellar/soroban-lite.ts;
     // the full SDK stays available to CHW / payout / SEP-10 code.

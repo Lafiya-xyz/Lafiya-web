@@ -1,4 +1,5 @@
 import { logWarn } from "@/lib/logging/logger";
+import { systemClock, type Clock } from "@/lib/time/clock";
 
 /**
  * Quorum-read attestations across independent Soroban RPC providers (Issue #895).
@@ -22,6 +23,13 @@ export const QUORUM_PROVIDER_TIMEOUT_MS = 2000;
 /** Maximum `latestLedger` difference between providers still considered agreeing. */
 export const QUORUM_LEDGER_SKEW_TOLERANCE = 5;
 
+/**
+ * Maximum tolerated lag between the RPC's latest ledger close time and the
+ * server clock. Beyond this, ledger time and wall-clock time are too far apart
+ * to make a trustworthy freshness/expiry decision, so we fail closed.
+ */
+export const QUORUM_LEDGER_LAG_BUDGET_MS = 30_000;
+
 export type QuorumOutcome = "verified" | "verification_inconclusive";
 
 export interface QuorumProviderResult<T> {
@@ -29,6 +37,11 @@ export interface QuorumProviderResult<T> {
   provider: string;
   value: T | null;
   latestLedger: number;
+  /**
+   * Close time of the provider's latest ledger, in epoch milliseconds. When
+   * present, it is the authoritative time for on-chain validity decisions.
+   */
+  latestLedgerCloseTime?: number | null;
 }
 
 export interface QuorumReadResult<T> {
@@ -37,6 +50,11 @@ export interface QuorumReadResult<T> {
   value: T | null;
   /** Ledger the agreed value was observed at, when verified. */
   latestLedger: number | null;
+  /**
+   * Close time (epoch ms) of the agreed ledger, when verified. Callers must
+   * judge on-chain expiry against this, not against the server clock.
+   */
+  latestLedgerCloseTime: number | null;
   /** Provider whose result was used (first agreeing provider), when verified. */
   provider: string | null;
   /** Machine-readable reason for an inconclusive outcome. */
@@ -49,7 +67,8 @@ export type QuorumInconclusiveReason =
   | "insufficient_providers"
   | "insufficient_responses"
   | "entry_mismatch"
-  | "ledger_skew";
+  | "ledger_skew"
+  | "ledger_lag";
 
 /** Process-lifetime disagreement counters, exported for metrics scraping. */
 export const quorumMetrics = {
@@ -62,13 +81,14 @@ export const quorumMetrics = {
     insufficient_responses: 0,
     entry_mismatch: 0,
     ledger_skew: 0,
+    ledger_lag: 0,
   } as Record<QuorumInconclusiveReason, number>,
 };
 
 function recordInconclusive(reason: QuorumInconclusiveReason): void {
   quorumMetrics.inconclusive++;
   quorumMetrics.byReason[reason]++;
-  if (reason === "entry_mismatch" || reason === "ledger_skew") {
+  if (reason === "entry_mismatch" || reason === "ledger_skew" || reason === "ledger_lag") {
     quorumMetrics.disagreements++;
     // Alert signal: providers disagree about on-chain state. Never includes
     // the record hash or any capability token.
@@ -136,10 +156,17 @@ function sameValue(a: unknown, b: unknown): boolean {
  */
 export function evaluateQuorum<T>(
   results: readonly QuorumProviderResult<T>[],
-  options: { minProviders?: number; skewTolerance?: number } = {},
+  options: {
+    minProviders?: number;
+    skewTolerance?: number;
+    lagBudgetMs?: number;
+    clock?: Clock;
+  } = {},
 ): QuorumReadResult<T> {
   const minProviders = options.minProviders ?? 2;
   const skewTolerance = options.skewTolerance ?? QUORUM_LEDGER_SKEW_TOLERANCE;
+  const lagBudgetMs = options.lagBudgetMs ?? QUORUM_LEDGER_LAG_BUDGET_MS;
+  const clock = options.clock ?? systemClock;
 
   const inconclusive = (
     reason: QuorumInconclusiveReason,
@@ -150,6 +177,7 @@ export function evaluateQuorum<T>(
       outcome: "verification_inconclusive",
       value: null,
       latestLedger: null,
+      latestLedgerCloseTime: null,
       provider: null,
       reason,
       answered,
@@ -172,11 +200,23 @@ export function evaluateQuorum<T>(
     return inconclusive(anySameEntry ? "ledger_skew" : "entry_mismatch", results.length);
   }
 
+  // Fail closed when the RPC's latest ledger is lagging behind the server clock
+  // by more than the lag budget: ledger time and wall-clock time disagree too
+  // much to trust a freshness/expiry decision near the boundary.
+  const closeTime = first.latestLedgerCloseTime ?? null;
+  if (closeTime !== null) {
+    const lagMs = clock.now() - closeTime;
+    if (lagMs > lagBudgetMs) {
+      return inconclusive("ledger_lag", results.length);
+    }
+  }
+
   quorumMetrics.verified++;
   return {
     outcome: "verified",
     value: first.value,
     latestLedger: first.latestLedger,
+    latestLedgerCloseTime: closeTime,
     provider: first.provider,
     reason: null,
     answered: results.length,
@@ -195,6 +235,8 @@ export async function quorumRead<T>(
     minProviders?: number;
     skewTolerance?: number;
     timeoutMs?: number;
+    lagBudgetMs?: number;
+    clock?: Clock;
   } = {},
 ): Promise<QuorumReadResult<T>> {
   const minProviders = options.minProviders ?? 2;
@@ -204,6 +246,7 @@ export async function quorumRead<T>(
       outcome: "verification_inconclusive",
       value: null,
       latestLedger: null,
+      latestLedgerCloseTime: null,
       provider: null,
       reason: "insufficient_providers",
       answered: 0,
@@ -215,5 +258,7 @@ export async function quorumRead<T>(
   return evaluateQuorum(results, {
     minProviders,
     skewTolerance: options.skewTolerance,
+    lagBudgetMs: options.lagBudgetMs,
+    clock: options.clock,
   });
 }

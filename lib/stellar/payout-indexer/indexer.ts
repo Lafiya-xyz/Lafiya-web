@@ -1,5 +1,6 @@
 import { type LeaseRunner, unleasedRunner } from "@/lib/jobs/lease-runner";
 import { logError, logInfo, logWarn } from "@/lib/logging/logger";
+import { PINNED_USDC_ISSUER } from "@/lib/stellar/assets";
 
 import type {
   AttestationSource,
@@ -7,6 +8,128 @@ import type {
   PayoutIndexerSummary,
   PayoutSource,
 } from "./types";
+
+/**
+ * Classification of an inbound operation observed on a treasury or CHW
+ * account. Only `expected` operations are allowed to touch the main payout
+ * tables; everything else is quarantined so it cannot bloat or poison
+ * reconciliation.
+ */
+export type InboundClassification = "expected" | "unsolicited";
+
+export interface InboundClassificationInput {
+  /** Stellar account the operation was sent to (treasury or CHW). */
+  destination?: string;
+  /** Stellar account the operation was sent from. */
+  source?: string;
+  /** Asset code, if the operation carries an asset. */
+  assetCode?: string;
+  /** Asset issuer, if the operation carries an asset. */
+  assetIssuer?: string;
+  /** Memo text attached to the transaction, if any. */
+  memo?: string;
+  /** Amount in stroops (or asset base units) as a string. */
+  amount?: string;
+}
+
+export interface InboundClassifierConfig {
+  /** Allowlisted funder accounts whose deposits are expected. */
+  allowedFunders: ReadonlySet<string>;
+  /** Expected memo prefixes/patterns for legitimate deposits. */
+  expectedMemoPatterns: readonly RegExp[];
+  /** Minimum amount (inclusive) below which a payment is treated as dust. */
+  dustThreshold: string;
+  /** Pinned USDC issuer expected for USDC deposits. */
+  usdcIssuer: string;
+}
+
+const DEFAULT_EXPECTED_MEMO_PATTERNS: readonly RegExp[] = [
+  /^chw[-_:]?[a-z0-9-]+$/i,
+  /^payout[-_:]?[a-z0-9-]+$/i,
+  /^disbursement[-_:]?[a-z0-9-]+$/i,
+];
+
+const DEFAULT_DUST_THRESHOLD = "1000000"; // 0.1 USDC (7 decimals)
+
+/**
+ * Classify an inbound operation as `expected` or `unsolicited`.
+ *
+ * Expected operations are:
+ *  - deposits from an allowlisted funder account, or
+ *  - USDC transfers from the pinned USDC issuer, or
+ *  - operations carrying an expected memo pattern,
+ * provided they are not dust (below the dust threshold).
+ *
+ * Everything else (dust, unknown assets, unknown memos, unknown senders) is
+ * classified as `unsolicited` and quarantined.
+ */
+export function classifyInboundOperation(
+  input: InboundClassificationInput,
+  config: Partial<InboundClassifierConfig> = {},
+): InboundClassification {
+  const allowedFunders = config.allowedFunders ?? new Set<string>();
+  const expectedMemoPatterns = config.expectedMemoPatterns ?? DEFAULT_EXPECTED_MEMO_PATTERNS;
+  const dustThreshold = config.dustThreshold ?? DEFAULT_DUST_THRESHOLD;
+  const usdcIssuer = config.usdcIssuer ?? PINNED_USDC_ISSUER;
+
+  // Dust payments are always unsolicited regardless of sender.
+  if (input.amount !== undefined) {
+    try {
+      if (BigInt(input.amount) < BigInt(dustThreshold)) {
+        return "unsolicited";
+      }
+    } catch {
+      // Non-numeric amount: treat as unsolicited to be safe.
+      return "unsolicited";
+    }
+  }
+
+  const fromAllowedFunder = input.source !== undefined && allowedFunders.has(input.source);
+  const fromPinnedUsdcIssuer =
+    input.assetIssuer !== undefined &&
+    input.assetIssuer === usdcIssuer &&
+    (input.assetCode === undefined || input.assetCode.toUpperCase() === "USDC");
+
+  const hasExpectedMemo =
+    input.memo !== undefined && expectedMemoPatterns.some((pattern) => pattern.test(input.memo!));
+
+  if (fromAllowedFunder || fromPinnedUsdcIssuer || hasExpectedMemo) {
+    return "expected";
+  }
+
+  return "unsolicited";
+}
+
+/**
+ * Size-bounded quarantine table for unsolicited inbound operations. Stores
+ * aggregated counters keyed by a coarse signature (source + asset + memo
+ * presence) rather than raw memo text, so spam cannot bloat the table or
+ * inject misleading text into operator views.
+ */
+export interface UnsolicitedQuarantineStore {
+  /** Record a batch of unsolicited operations, aggregating counters. */
+  recordUnsolicited(
+    signature: string,
+    count: number,
+    sample: { source?: string; assetCode?: string; hasMemo: boolean },
+  ): Promise<void>;
+  /** Read the current aggregated counter for a signature. */
+  getUnsolicitedCount(signature: string): Promise<number>;
+}
+
+export const MAX_QUARANTINE_SIGNATURES = 1000;
+export const UNSOLICITED_VOLUME_ALERT_THRESHOLD = 100;
+
+/**
+ * Build a coarse, memo-free signature for an unsolicited operation so that
+ * aggregated counters stay bounded and never store raw memo text.
+ */
+export function unsolicitedSignature(input: InboundClassificationInput): string {
+  const source = input.source ?? "unknown";
+  const asset = input.assetCode ? `${input.assetCode}:${input.assetIssuer ?? "native"}` : "native";
+  const hasMemo = input.memo !== undefined && input.memo.length > 0 ? "memo" : "nomemo";
+  return `${source}|${asset}|${hasMemo}`;
+}
 
 /**
  * Durable queue abstraction used to move background work off the cron-triggered
@@ -52,6 +175,8 @@ export class PayoutIndexer {
     private readonly startPaymentCursor = "0",
     private readonly queue?: IndexerQueue,
     private readonly runLeased: LeaseRunner = unleasedRunner,
+    private readonly quarantine?: UnsolicitedQuarantineStore,
+    private readonly classifierConfig: Partial<InboundClassifierConfig> = {},
   ) {}
 
   /**
@@ -160,7 +285,56 @@ export class PayoutIndexer {
       let paymentConflictCount = 0;
       let maxPaymentLedger = paymentCheckpoint?.ledgerNumber ?? BigInt(0);
 
+      // Quarantine unsolicited inbound operations instead of applying them to
+      // the main payout tables. Aggregated counters keep the quarantine table
+      // size-bounded and never surface raw memo text.
+      const unsolicitedCounts = new Map<
+        string,
+        { count: number; sample: { source?: string; assetCode?: string; hasMemo: boolean } }
+      >();
+      let unsolicitedTotal = 0;
+
       for (const event of paymentPage.events) {
+        const classification = classifyInboundOperation(
+          {
+            source: event.source,
+            destination: event.destination,
+            assetCode: event.assetCode,
+            assetIssuer: event.assetIssuer,
+            memo: event.memo,
+            amount: event.amount,
+          },
+          this.classifierConfig,
+        );
+
+        if (classification === "unsolicited") {
+          unsolicitedTotal++;
+          const signature = unsolicitedSignature({
+            source: event.source,
+            assetCode: event.assetCode,
+            assetIssuer: event.assetIssuer,
+            memo: event.memo,
+          });
+          const existing = unsolicitedCounts.get(signature);
+          if (existing) {
+            existing.count++;
+          } else if (unsolicitedCounts.size < MAX_QUARANTINE_SIGNATURES) {
+            unsolicitedCounts.set(signature, {
+              count: 1,
+              sample: {
+                source: event.source,
+                assetCode: event.assetCode,
+                hasMemo: event.memo !== undefined && event.memo.length > 0,
+              },
+            });
+          }
+
+          if (event.ledger) {
+            maxPaymentLedger = BigInt(Math.max(Number(maxPaymentLedger), event.ledger));
+          }
+          continue;
+        }
+
         const result = await this.store.applyPayout(event);
 
         if (result.reorgDetected) {
@@ -188,6 +362,26 @@ export class PayoutIndexer {
         // Track max ledger for checkpoint (Horizon may not provide ledger_number)
         if (event.ledger) {
           maxPaymentLedger = BigInt(Math.max(Number(maxPaymentLedger), event.ledger));
+        }
+      }
+
+      // Persist aggregated quarantine counters and alert on unusual volume.
+      if (unsolicitedTotal > 0) {
+        if (this.quarantine) {
+          for (const [signature, entry] of unsolicitedCounts) {
+            await this.quarantine.recordUnsolicited(signature, entry.count, entry.sample);
+          }
+        }
+        if (unsolicitedTotal >= UNSOLICITED_VOLUME_ALERT_THRESHOLD) {
+          logWarn("Unusual volume of unsolicited inbound operations detected", {
+            unsolicitedTotal,
+            distinctSignatures: unsolicitedCounts.size,
+          });
+        } else {
+          logInfo("Unsolicited inbound operations quarantined", {
+            unsolicitedTotal,
+            distinctSignatures: unsolicitedCounts.size,
+          });
         }
       }
 
@@ -257,7 +451,8 @@ export class PayoutIndexer {
 
       const summary = {
         attestations: attestationPage.events.length,
-        payments: paymentPage.events.length,
+        payments: paymentPage.events.length - unsolicitedTotal,
+        unsolicitedPayments: unsolicitedTotal,
         attestationCursor: attestationPage.cursor,
         paymentCursor: paymentPage.cursor,
         attestationCheckpoint: attestationCheckpoint,

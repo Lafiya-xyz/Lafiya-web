@@ -9,6 +9,8 @@ import type {
   PayoutIndexerStore,
   StreamName,
   LedgerAwareApplyResult,
+  UnsolicitedOperation,
+  UnsolicitedVolumeCounter,
 } from "./types";
 import type {
   LedgerCheckpoint,
@@ -344,5 +346,65 @@ export class SupabasePayoutIndexerStore implements PayoutIndexerStore {
       p_resolution_notes: resolutionNotes,
     });
     assertNoError(error, "reconcile conflicting record");
+  }
+
+  /**
+   * Record an unsolicited inbound operation in the quarantine table.
+   *
+   * The quarantine table is size-bounded (retention enforced by the
+   * `quarantine_unsolicited_operation` RPC / scheduled cleanup), so floods of
+   * dust payments never grow the main payout/attestation tables. Memo text is
+   * stored verbatim for auditability but must always be escaped at render time.
+   */
+  async recordUnsolicitedOperation(
+    operation: UnsolicitedOperation,
+  ): Promise<void> {
+    const { error } = await this.client.rpc("quarantine_unsolicited_operation", {
+      p_stream: operation.stream,
+      p_account: operation.account,
+      p_ledger_number: operation.ledgerNumber.toString(),
+      p_transaction_hash: operation.transactionHash,
+      p_paging_token: operation.pagingToken,
+      p_operation_type: operation.operationType,
+      p_asset: operation.asset ?? null,
+      p_amount: operation.amount ?? null,
+      p_source_account: operation.sourceAccount ?? null,
+      p_memo: operation.memo ?? null,
+      p_reason: operation.reason,
+      p_observed_at: operation.observedAt,
+    });
+    assertNoError(error, `quarantine ${operation.stream} unsolicited operation`);
+  }
+
+  /**
+   * Read aggregated unsolicited-operation volume counters for alerting.
+   * Counters are bucketed per stream/account/reason over a rolling window.
+   */
+  async getUnsolicitedVolumeCounters(
+    stream: StreamName,
+    windowMinutes = 60,
+  ): Promise<UnsolicitedVolumeCounter[]> {
+    const { data, error } = await this.client.rpc(
+      "get_unsolicited_volume_counters",
+      {
+        p_stream: stream,
+        p_window_minutes: windowMinutes,
+      },
+    );
+    assertNoError(error, `get ${stream} unsolicited volume counters`);
+
+    if (!data) {
+      return [];
+    }
+
+    return (data as any[]).map((row) => ({
+      stream: row.stream,
+      account: row.account,
+      reason: row.reason,
+      operationCount: Number(row.operation_count ?? 0),
+      totalAmount: row.total_amount ?? null,
+      windowStart: new Date(row.window_start),
+      windowEnd: new Date(row.window_end),
+    }));
   }
 }
