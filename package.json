@@ -52,6 +52,7 @@
     "flags:check": "node scripts/check-flags.mjs",
     "alerts:check": "node scripts/check-alert-catalog.mjs",
     "alerts:report": "node scripts/alert-quality.mjs",
+    "oncall:check": "node scripts/check-oncall-routing.mjs",
     "schedules:generate": "node scripts/schedules.mjs",
     "schedules:check": "node scripts/schedules.mjs --check",
     "env:drift": "node scripts/env-drift.mjs --check-doc",
