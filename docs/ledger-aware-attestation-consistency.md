@@ -399,7 +399,52 @@ await invalidateAttestationCacheBatch(
 // (manual database edit or operator tool)
 ```
 
+## Time Authority and Skew Handling
+
+Freshness and expiry decisions previously mixed server wall-clock time (`Date.now()`), Postgres `now()`, and ledger close times returned by RPC. These clocks can differ by seconds to minutes (slow ledgers, a lagging RPC node, serverless clock drift), so the same attestation could be "valid" on one path and "expired" on another, and the UI badge and audit trail could disagree.
+
+### Single Time-Authority Rule
+
+Every decision names exactly one time authority:
+
+1. **On-chain validity is judged by ledger time.** Expiry of an attestation is computed against the ledger close time of the latest ledger observed from RPC (`latestLedgerCloseTime`), never against server wall-clock time.
+2. **Off-chain policy is judged by server time.** Cache TTLs, rate limits, and other non-chain policy use the injected `Clock` abstraction (server time), with an explicit skew budget so that a small clock difference cannot flip a decision.
+3. **RPC lag beyond the budget fails closed.** If the RPC's latest ledger close time is older than the lag budget relative to server time, the read is treated as unverified and the UI shows **"unverified, checking…"** rather than "verified".
+
+### Budgets
+
+| Budget | Value | Meaning |
+| --- | --- | --- |
+| `LEDGER_SKEW_BUDGET_MS` | 30 s | Maximum tolerated difference between server time and ledger close time for off-chain policy decisions. |
+| `RPC_LAG_BUDGET_MS` | 30 s | Maximum tolerated lag of the RPC's latest ledger close time behind server time before reads fail closed. |
+| `EXPIRY_SKEW_WINDOW_MS` | 30 s | Window around an attestation's expiry boundary in which a lagging RPC must never yield "verified". |
+
+### Decision Matrix (UI badge vs audit)
+
+Both the UI badge and the audit decision are derived from the same pure function over the same inputs (`latestLedgerCloseTime`, attestation expiry, server time via `Clock`), so they always agree.
+
+| Condition | UI badge | Audit decision |
+| --- | --- | --- |
+| RPC lag > `RPC_LAG_BUDGET_MS` | unverified, checking… | `unverified_stale_rpc` |
+| Ledger time < expiry − `EXPIRY_SKEW_WINDOW_MS` | verified | `verified` |
+| Ledger time within `EXPIRY_SKEW_WINDOW_MS` of expiry and RPC lagging | unverified, checking… | `unverified_stale_rpc` |
+| Ledger time ≥ expiry | expired | `expired` |
+| No attestation found | unverified | `not_found` |
+
+### Boundary Cases Covered by Tests
+
+- Server clock ahead of ledger close time by more than the skew budget.
+- Server clock behind ledger close time by more than the skew budget.
+- RPC lagging more than 30 s while the attestation is within the skew window of expiry (must never yield "verified").
+- Attestation exactly at the expiry boundary and one millisecond either side.
+- Property test asserting the UI badge and audit decision agree for the same inputs across randomized skewed clocks and lagging RPC responses.
+
+### Clock Usage
+
+All time reads in `lib/attestation` and `lib/stellar` go through the `Clock` abstraction. Raw `Date.now()` is banned in those modules by lint rule.
+
 ## Future Improvements
+=======
 
 1. **Per-Hash Cache Tags**: Switch from generic `"attestation"` tag to per-hash `"attestation:${recordHash}"` for surgical invalidation
 2. **Distributed Checkpoint**: Add optional Redis-backed checkpoint for multi-instance coordination

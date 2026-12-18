@@ -216,6 +216,25 @@ export class ReconciliationEngine {
         throw new Error(`fetch chw_payouts: ${payoutsError.message}`);
       }
 
+      // Unsolicited inbound operations (dust, spam, unexpected memos) are
+      // quarantined in a separate table and must never enter reconciliation.
+      // We only count them for auditability/alerting; their memo text is never
+      // surfaced here.
+      const { count: unsolicitedCount, error: unsolicitedError } = await this.client
+        .from("unsolicited_inbound_operations")
+        .select("id", { count: "exact", head: true });
+
+      if (unsolicitedError) {
+        logWarn("Failed to count quarantined unsolicited operations", {
+          error: unsolicitedError.message,
+        });
+      } else if (unsolicitedCount && unsolicitedCount > 0) {
+        logInfo("Quarantined unsolicited inbound operations excluded from reconciliation", {
+          unsolicitedCount,
+        });
+      }
+=======
+
       // Build maps for quick lookup
       const attestationsByHash = new Map(
         (attestationData || []).map((att: any) => [att.record_hash, att]),

@@ -7,6 +7,64 @@ import type {
   VerificationEventSource,
 } from "./types";
 
+/**
+ * Actual TTL-extension (storage rent) spend observed from indexed
+ * transactions. Fees are denominated in stroops (1 XLM = 10^7 stroops) and
+ * aggregated over a rolling window so the capacity model's forecast can be
+ * compared with live spend (Issue #1056).
+ */
+export interface RentSpendMetrics {
+  /** Total TTL-extension fees observed in the rolling window, in stroops. */
+  actualStroops: number;
+  /** Number of attestation entries whose TTL was extended. */
+  extendedEntries: number;
+  /** Number of indexed transactions that carried a TTL extension. */
+  extendedTransactions: number;
+  /** Inclusive ledger range covered by the rolling window. */
+  windowStartLedger: number | null;
+  windowEndLedger: number | null;
+  /** Projected 30-day burn extrapolated from the rolling window, in stroops. */
+  projected30DayStroops: number;
+}
+
+/** Optional sink that persists/aggregates observed TTL-extension fees. */
+export interface RentSpendRecorder {
+  /**
+   * Record the TTL-extension fee (in stroops) observed for a single finalized
+   * transaction at the given ledger. Implementations must be idempotent on
+   * (transactionHash, ledgerSequence) so replays do not double count.
+   */
+  recordTtlExtension(input: {
+    transactionHash: string;
+    ledgerSequence: number;
+    feeStroops: number;
+    extendedEntries: number;
+  }): Promise<void>;
+  /** Return the aggregated actual spend for the rolling window. */
+  getRentSpendMetrics(): Promise<RentSpendMetrics>;
+}
+
+const EMPTY_RENT_METRICS: RentSpendMetrics = {
+  actualStroops: 0,
+  extendedEntries: 0,
+  extendedTransactions: 0,
+  windowStartLedger: null,
+  windowEndLedger: null,
+  projected30DayStroops: 0,
+};
+
+function ttlExtensionFee(event: FinalizedAttestationEvent): {
+  feeStroops: number;
+  extendedEntries: number;
+} | null {
+  const fee = event.ttlExtensionFeeStroops;
+  if (fee === undefined || fee === null) return null;
+  if (!Number.isSafeInteger(fee) || fee < 0) return null;
+  const entries = event.ttlExtendedEntries ?? 1;
+  if (!Number.isSafeInteger(entries) || entries < 0) return null;
+  return { feeStroops: fee, extendedEntries: entries };
+}
+
 function invalidReason(event: FinalizedAttestationEvent): string | null {
   if (!event.eventId || !event.intentId || !event.transactionHash)
     return "MALFORMED_EVENT";
@@ -63,7 +121,32 @@ export class VerificationIndexer {
     private readonly source: VerificationEventSource,
     private readonly backfill?: BackfillAdapter,
     private readonly runLeased: LeaseRunner = unleasedRunner,
+    private readonly rentSpend?: RentSpendRecorder,
   ) {}
+
+  /**
+   * Expose actual TTL-extension spend for scraping alongside the capacity
+   * model's forecast (Issue #1056). Returns zeroed metrics when no recorder is
+   * configured.
+   */
+  async getRentSpendMetrics(): Promise<RentSpendMetrics> {
+    if (!this.rentSpend) return { ...EMPTY_RENT_METRICS };
+    return this.rentSpend.getRentSpendMetrics();
+  }
+
+  private async recordRentSpend(
+    event: FinalizedAttestationEvent,
+  ): Promise<void> {
+    if (!this.rentSpend) return;
+    const observed = ttlExtensionFee(event);
+    if (!observed) return;
+    await this.rentSpend.recordTtlExtension({
+      transactionHash: event.transactionHash,
+      ledgerSequence: event.ledgerSequence,
+      feeStroops: observed.feeStroops,
+      extendedEntries: observed.extendedEntries,
+    });
+  }
 
   /**
    * Run one indexing pass while holding the `verification-indexer` lease
@@ -120,6 +203,7 @@ export class VerificationIndexer {
           quarantined += 1;
         } else {
           await this.store.applyFinalized(event);
+          await this.recordRentSpend(event);
           applied += 1;
         }
       }
@@ -155,6 +239,7 @@ export class VerificationIndexer {
         await this.store.quarantine(event.eventId || "invalid-event", reason);
       } else {
         await this.store.applyFinalized(event);
+        await this.recordRentSpend(event);
         applied += 1;
       }
     }

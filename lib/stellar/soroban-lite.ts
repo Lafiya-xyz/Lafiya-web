@@ -311,3 +311,41 @@ export function decodeScVal(base64: string): NativeScVal {
   if (!reader.done()) throw new Error("Trailing bytes after ScVal");
   return value;
 }
+
+// ---------------------------------------------------------------------------
+// RPC response metadata
+
+/**
+ * Ledger metadata surfaced from a Soroban RPC response.
+ *
+ * `latestLedgerCloseTime` is the ledger close time (Unix seconds) reported by
+ * the RPC node. Freshness and expiry decisions must be judged against this
+ * value rather than the server wall clock, so callers can detect a lagging
+ * node and fail closed. It is `undefined` when the RPC response omitted it.
+ */
+export interface LedgerMetadata {
+  latestLedger: number;
+  latestLedgerCloseTime?: number;
+}
+
+/**
+ * Extract ledger metadata from a raw `simulateTransaction` (or
+ * `getLatestLedger`) JSON response. Returns `undefined` when the response does
+ * not carry a usable `latestLedger`, so callers can fail closed.
+ */
+export function extractLedgerMetadata(
+  response: unknown,
+): LedgerMetadata | undefined {
+  if (!response || typeof response !== "object") return undefined;
+  const record = response as Record<string, unknown>;
+  const latestLedger = record.latestLedger;
+  if (typeof latestLedger !== "number" || !Number.isFinite(latestLedger)) {
+    return undefined;
+  }
+  const rawCloseTime = record.latestLedgerCloseTime;
+  const latestLedgerCloseTime =
+    typeof rawCloseTime === "number" && Number.isFinite(rawCloseTime)
+      ? rawCloseTime
+      : undefined;
+  return { latestLedger, latestLedgerCloseTime };
+}

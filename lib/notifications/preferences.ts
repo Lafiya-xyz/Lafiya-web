@@ -34,6 +34,7 @@ export const TEMPLATE_CLASS: Record<string, EventClass> = {
   "chw.verification_complete": "account_updates",
   "chw.reattestation_requested": "reminders",
   "chw.certification_expiring": "account_updates",
+  "chw.reverification_reminder": "reminders",
 };
 
 export interface NotificationPreferences {
@@ -197,4 +198,149 @@ export function fromRow(row: Row | null): NotificationPreferences {
     batchLowPriority: row.batch_low_priority,
     safetyMode: row.safety_mode ?? false,
   };
+}
+
+/**
+ * Patient re-verification reminder path (issue #1054).
+ *
+ * The scheduling job asks this helper whether a reminder should go out now,
+ * on which channel, and with which one-tap "confirm availability" link. The
+ * decision always goes through `decide`, so opt-outs, quiet hours, low-priority
+ * batching and safety mode are enforced exactly as for every other message.
+ */
+export const REVERIFICATION_REMINDER_TEMPLATE = "chw.reverification_reminder";
+
+/** Channel preference order used when the patient has no explicit preference. */
+export const DEFAULT_REMINDER_CHANNEL_ORDER: readonly NotificationChannel[] = ["sms", "push", "email"];
+
+export interface ReverificationReminderInput {
+  /** Patient's notification preferences. */
+  prefs: NotificationPreferences;
+  /** Channels the patient can actually receive on (e.g. verified contact points). */
+  availableChannels: readonly NotificationChannel[];
+  /** Optional explicit preferred channel; falls back to `DEFAULT_REMINDER_CHANNEL_ORDER`. */
+  preferredChannel?: NotificationChannel | null;
+  /** Time the job is evaluating the reminder. */
+  at?: Date;
+  /** Signed one-tap "confirm availability" link for this visit request. */
+  confirmUrl: string;
+  /** ISO timestamp at which the attestation expires (for copy only). */
+  expiresAt?: string;
+}
+
+export type ReverificationReminderPlan =
+  | {
+      action: "send";
+      channel: NotificationChannel;
+      template: string;
+      confirmUrl: string;
+      /** Earliest time to retry when the message was deferred by quiet hours. */
+      deferUntil?: Date;
+    }
+  | {
+      action: "defer";
+      channel: NotificationChannel;
+      template: string;
+      confirmUrl: string;
+      /** Local time when quiet hours end, as a Date. */
+      deferUntil: Date;
+    }
+  | {
+      action: "skip";
+      reason: "no_channel" | "opted_out" | "safety_mode";
+      template: string;
+    };
+
+/** Returns the next instant at which quiet hours end for the given preferences. */
+export function quietHoursEnd(at: Date, prefs: NotificationPreferences): Date {
+  const { quietStart: s, quietEnd: e } = prefs;
+  if (s === null || e === null || s === e) return at;
+  const now = localMinutes(at, prefs.timezone);
+  const minutesUntilEnd = e > now ? e - now : 24 * 60 - now + e;
+  return new Date(at.getTime() + minutesUntilEnd * 60_000);
+}
+
+/**
+ * Choose the channel to use for a re-verification reminder. Explicit opt-outs
+ * (`channels.reminders[channel] === false`) are respected, and the patient's
+ * preferred channel wins when it is available and not opted out.
+ */
+export function selectReminderChannel(
+  prefs: NotificationPreferences,
+  availableChannels: readonly NotificationChannel[],
+  preferredChannel?: NotificationChannel | null,
+): NotificationChannel | null {
+  const optedOut = (ch: NotificationChannel) => prefs.channels.reminders?.[ch] === false;
+  const candidates: NotificationChannel[] = [];
+  if (preferredChannel) candidates.push(preferredChannel);
+  for (const ch of DEFAULT_REMINDER_CHANNEL_ORDER) candidates.push(ch);
+  for (const ch of availableChannels) candidates.push(ch);
+  for (const ch of candidates) {
+    if (availableChannels.includes(ch) && !optedOut(ch)) return ch;
+  }
+  return null;
+}
+
+/**
+ * Decide whether to send a re-verification reminder now, defer it past quiet
+ * hours, or skip it. Never bypasses `decide`.
+ */
+export function planReverificationReminder(input: ReverificationReminderInput): ReverificationReminderPlan {
+  const at = input.at ?? new Date();
+  const template = REVERIFICATION_REMINDER_TEMPLATE;
+  const channel = selectReminderChannel(input.prefs, input.availableChannels, input.preferredChannel);
+
+  if (input.prefs.safetyMode) {
+    return { action: "skip", reason: "safety_mode", template };
+  }
+  if (!channel) {
+    const anyOptedOut = input.availableChannels.some((ch) => input.prefs.channels.reminders?.[ch] === false);
+    return { action: "skip", reason: anyOptedOut ? "opted_out" : "no_channel", template };
+  }
+
+  const decision = decide(template, channel, input.prefs, at);
+  if (decision === "skip") {
+    return { action: "skip", reason: "opted_out", template };
+  }
+  if (decision === "defer") {
+    return {
+      action: "defer",
+      channel,
+      template,
+      confirmUrl: input.confirmUrl,
+      deferUntil: quietHoursEnd(at, input.prefs),
+    };
+  }
+  // "send" and "batch" both mean the reminder is due; low-priority batching is
+  // handled by the notification service, not by the scheduling job.
+  return { action: "send", channel, template, confirmUrl: input.confirmUrl };
+}
+
+/**
+ * Build a signed one-tap "confirm availability" link for a visit request.
+ * The signature covers the request id and expiry so links cannot be replayed
+ * or forged; the caller supplies the HMAC implementation.
+ */
+export function buildConfirmAvailabilityUrl(params: {
+  baseUrl: string;
+  requestId: string;
+  expiresAt: string;
+  sign: (payload: string) => string;
+}): string {
+  const payload = `${params.requestId}.${params.expiresAt}`;
+  const signature = params.sign(payload);
+  const url = new URL(`/reverification/confirm/${encodeURIComponent(params.requestId)}`, params.baseUrl);
+  url.searchParams.set("exp", params.expiresAt);
+  url.searchParams.set("sig", signature);
+  return url.toString();
+}
+
+/** Verify a confirm-availability link signature. */
+export function verifyConfirmAvailabilityUrl(params: {
+  requestId: string;
+  expiresAt: string;
+  signature: string;
+  verify: (payload: string, signature: string) => boolean;
+}): boolean {
+  return params.verify(`${params.requestId}.${params.expiresAt}`, params.signature);
 }

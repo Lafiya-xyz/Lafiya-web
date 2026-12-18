@@ -23,6 +23,50 @@ type ReportEntry = {
 
 const REPORTS_DIR = path.join(process.cwd(), "compliance", "transparency", "reports");
 const INDEX_FILE = path.join(REPORTS_DIR, "index.json");
+const RENT_METRICS_FILE = path.join(
+  process.cwd(),
+  "compliance",
+  "transparency",
+  "storage-rent.json",
+);
+
+type RentMetrics = {
+  generatedAt?: string;
+  currency?: string;
+  budget30d?: number;
+  actual30d?: number;
+  forecast30d?: number;
+  forecastMonthly?: number;
+  cards?: number;
+  strategy?: string;
+  ttlExtensionFees?: number;
+  rentFees?: number;
+  source?: string;
+};
+
+function loadRentMetrics(): RentMetrics | null {
+  try {
+    const raw = fs.readFileSync(RENT_METRICS_FILE, "utf8");
+    const parsed = JSON.parse(raw) as RentMetrics;
+    if (!parsed || typeof parsed !== "object") return null;
+    return parsed;
+  } catch {
+    return null;
+  }
+}
+
+function formatAmount(value: number | undefined, currency?: string): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  const formatted = value.toLocaleString("en-US", {
+    maximumFractionDigits: 2,
+  });
+  return currency ? `${formatted} ${currency}` : formatted;
+}
+
+function formatCount(value: number | undefined): string {
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return value.toLocaleString("en-US");
+}
 
 function loadReports(): ReportEntry[] {
   try {
@@ -55,6 +99,12 @@ function shortHash(hash: string): string {
 export default function TransparencyPage() {
   const reports = loadReports();
   const latest = reports[0];
+  const rent = loadRentMetrics();
+  const budgetExceeded =
+    rent &&
+    typeof rent.actual30d === "number" &&
+    typeof rent.budget30d === "number" &&
+    rent.actual30d > rent.budget30d;
 
   return (
     <main className="mx-auto max-w-4xl px-4 py-12 sm:px-6 lg:px-8">
@@ -166,6 +216,118 @@ export default function TransparencyPage() {
           <p className="mt-4 rounded-md border border-gray-200 bg-gray-50 p-4 text-gray-700">
             No transparency report has been published yet. Reports are generated
             quarterly from system data.
+          </p>
+        )}
+      </section>
+
+      <section aria-labelledby="rent-heading" className="mb-12">
+        <h2 id="rent-heading" className="text-2xl font-semibold text-gray-900">
+          Soroban storage rent &amp; TTL-extension spend
+        </h2>
+        <p className="mt-2 text-gray-700">
+          Persistent contract storage on Soroban pays rent, and TTL extension
+          costs grow with the number of attestations. We publish the modeled
+          forecast alongside actual spend tracked from the indexers, and compare
+          the trailing 30-day burn against the published budget.
+        </p>
+
+        {rent ? (
+          <div className="mt-4 rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
+            {budgetExceeded ? (
+              <p
+                role="alert"
+                className="mb-4 rounded-md border border-red-300 bg-red-50 p-3 text-sm font-medium text-red-800"
+              >
+                30-day storage-rent burn exceeds the published budget.
+              </p>
+            ) : null}
+
+            <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <dt className="text-sm font-medium text-gray-500">
+                  Actual spend (trailing 30 days)
+                </dt>
+                <dd className="mt-1 text-lg font-semibold text-gray-900">
+                  {formatAmount(rent.actual30d, rent.currency)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-sm font-medium text-gray-500">
+                  Forecast spend (30 days)
+                </dt>
+                <dd className="mt-1 text-lg font-semibold text-gray-900">
+                  {formatAmount(rent.forecast30d, rent.currency)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-sm font-medium text-gray-500">
+                  30-day budget
+                </dt>
+                <dd className="mt-1 text-lg font-semibold text-gray-900">
+                  {formatAmount(rent.budget30d, rent.currency)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-sm font-medium text-gray-500">
+                  Modeled monthly forecast
+                </dt>
+                <dd className="mt-1 text-lg font-semibold text-gray-900">
+                  {formatAmount(rent.forecastMonthly, rent.currency)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-sm font-medium text-gray-500">
+                  Rent fees
+                </dt>
+                <dd className="mt-1 text-sm text-gray-900">
+                  {formatAmount(rent.rentFees, rent.currency)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-sm font-medium text-gray-500">
+                  TTL-extension fees
+                </dt>
+                <dd className="mt-1 text-sm text-gray-900">
+                  {formatAmount(rent.ttlExtensionFees, rent.currency)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-sm font-medium text-gray-500">
+                  Modeled card count
+                </dt>
+                <dd className="mt-1 text-sm text-gray-900">
+                  {formatCount(rent.cards)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-sm font-medium text-gray-500">
+                  TTL strategy
+                </dt>
+                <dd className="mt-1 text-sm text-gray-900">
+                  {rent.strategy ?? "—"}
+                </dd>
+              </div>
+            </dl>
+
+            <p className="mt-4 text-xs text-gray-500">
+              {rent.generatedAt ? (
+                <>
+                  Metrics generated{" "}
+                  <time dateTime={rent.generatedAt}>
+                    {formatDate(rent.generatedAt)}
+                  </time>
+                  .{" "}
+                </>
+              ) : null}
+              {rent.source ? <>Source: {rent.source}. </> : null}
+              See the capacity model documentation for assumptions and the
+              comparison of eager versus on-read TTL extension strategies.
+            </p>
+          </div>
+        ) : (
+          <p className="mt-4 rounded-md border border-gray-200 bg-gray-50 p-4 text-gray-700">
+            Storage-rent metrics have not been published yet. Figures are
+            generated from the capacity model and indexer fee data.
           </p>
         )}
       </section>
