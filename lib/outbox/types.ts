@@ -246,6 +246,75 @@ registerEventCatalogEntry({
   },
 });
 
+/**
+ * payout:payout_settled
+ *
+ * Emitted when a payout settles on-chain. Carries only opaque identifiers and
+ * non-PII financial facts — never the CHW's name, phone number, or any
+ * capability token. The SMS receipt handler resolves the localized message
+ * from these fields plus the short link derived from `settlement_id`.
+ */
+const payoutSettledV1Schema = z.object({
+  schema_version: z.literal(1),
+  settlement_id: z.string().uuid(),
+  transaction_hash: z.string().regex(/^0x[0-9a-f]{64}$/),
+  amount_usdc: z.string().regex(/^\d+(\.\d{1,6})?$/),
+  amount_ngn: z.string().regex(/^\d+(\.\d{1,2})?$/),
+  fx_snapshot_id: z.string().uuid(),
+  period_start: z.string().datetime(),
+  period_end: z.string().datetime(),
+  chw_pseudonymous_id: z.string().regex(/^[0-9a-f]{64}$/),
+});
+
+export type PayoutSettledV1 = z.infer<typeof payoutSettledV1Schema>;
+
+/** Current shape expected by the dispatcher. */
+export type PayoutSettledPayload = PayoutSettledV1;
+
+registerOutboxSchema({
+  key: "payout:payout_settled",
+  currentVersion: 1,
+  versions: [
+    {
+      version: 1,
+      schema: payoutSettledV1Schema,
+      // No upcaster on the current version.
+    },
+  ],
+});
+
+registerEventCatalogEntry({
+  key: "payout:payout_settled",
+  channel: "payout/payout_settled",
+  summary:
+    "Emitted when a payout settles on-chain; carries only opaque identifiers and non-PII financial facts.",
+  producer: {
+    id: "payouts",
+    description: "Payout settlement path (outbox producer).",
+  },
+  consumers: [
+    {
+      id: "outbox-dispatcher",
+      description: "Delivers the event to downstream handlers.",
+    },
+    {
+      id: "sms-receipts",
+      description: "Sends a localized SMS receipt for the settled payout.",
+    },
+  ],
+  classification: {
+    schema_version: "public",
+    settlement_id: "internal",
+    transaction_hash: "public",
+    amount_usdc: "internal",
+    amount_ngn: "internal",
+    fx_snapshot_id: "internal",
+    period_start: "internal",
+    period_end: "internal",
+    chw_pseudonymous_id: "secret",
+  },
+});
+
 // ─── Upcast helpers ──────────────────────────────────────────────────────────
 
 export type UpcastResult =

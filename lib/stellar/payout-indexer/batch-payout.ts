@@ -50,6 +50,183 @@ export const DEFAULT_MAX_OPERATIONS_PER_TRANSACTION = 100;
 export const MAX_ALLOWED_OPERATIONS_PER_TRANSACTION = 100;
 
 /**
+ * Default alert threshold for treasury liquidity forecasting (issue #1065):
+ * fire an alert when the projected pool depletion falls within this many days.
+ */
+export const DEFAULT_DEPLETION_ALERT_DAYS = 14;
+
+export interface DepletionAlertThresholds {
+  /** Alert when projected depletion is within this many days (default 14). */
+  depletionWithinDays?: number;
+  /** Optional absolute floor: alert when projected balance drops below this (USDC). */
+  minimumBalanceUsdc?: number;
+}
+
+export type DepletionAlertSeverity = "warning" | "critical";
+
+export interface DepletionAlert {
+  severity: DepletionAlertSeverity;
+  /** Funder pool id, or "aggregate" for the public/aggregate pool. */
+  poolId: string;
+  /** Days until projected depletion, or null when not projected to deplete. */
+  daysUntilDepletion: number | null;
+  projectedBalanceUsdc: number;
+  thresholdDays: number;
+  message: string;
+}
+
+export interface LiquidityForecastInput {
+  poolId: string;
+  currentBalanceUsdc: number;
+  /** Daily net outflow (outflow minus inflow) in USDC, ordered oldest -> newest. */
+  dailyNetOutflowUsdc: number[];
+  /** Optional seasonality multipliers (e.g. 7-day weekday factors), applied to the rolling rate. */
+  seasonalityMultipliers?: number[];
+}
+
+export interface LiquidityForecast {
+  poolId: string;
+  currentBalanceUsdc: number;
+  /** Rolling average daily net outflow used as the base rate. */
+  rollingDailyOutflowUsdc: number;
+  /** Seasonality-adjusted daily outflow projection. */
+  projectedDailyOutflowUsdc: number;
+  /** Days until the pool is projected to deplete, or null if inflow covers outflow. */
+  daysUntilDepletion: number | null;
+  /** Projected balance after `horizonDays` (default 30). */
+  projectedBalanceUsdc: number;
+  /** Confidence band (low/high) around the projected balance. */
+  confidenceBandUsdc: { low: number; high: number };
+}
+
+/**
+ * Simple, explainable liquidity forecast: rolling average daily net outflow
+ * (optionally seasonality-adjusted) projected forward against the current
+ * balance. Confidence band is derived from the standard deviation of the
+ * historical daily net outflow series.
+ */
+export function forecastLiquidity(
+  input: LiquidityForecastInput,
+  horizonDays = 30,
+): LiquidityForecast {
+  const series = input.dailyNetOutflowUsdc.filter((v) => Number.isFinite(v));
+  const window = series.slice(-30);
+  const rolling =
+    window.length > 0 ? window.reduce((a, b) => a + b, 0) / window.length : 0;
+
+  const seasonality = input.seasonalityMultipliers?.length
+    ? input.seasonalityMultipliers.reduce((a, b) => a + b, 0) /
+      input.seasonalityMultipliers.length
+    : 1;
+  const projectedDaily = rolling * seasonality;
+
+  const mean = rolling;
+  const variance =
+    window.length > 1
+      ? window.reduce((acc, v) => acc + (v - mean) ** 2, 0) / (window.length - 1)
+      : 0;
+  const stdDev = Math.sqrt(variance);
+
+  const daysUntilDepletion =
+    projectedDaily > 0
+      ? Math.max(0, input.currentBalanceUsdc / projectedDaily)
+      : null;
+
+  const projectedBalanceUsdc =
+    input.currentBalanceUsdc - projectedDaily * horizonDays;
+  const bandWidth = stdDev * Math.sqrt(horizonDays);
+
+  return {
+    poolId: input.poolId,
+    currentBalanceUsdc: input.currentBalanceUsdc,
+    rollingDailyOutflowUsdc: rolling,
+    projectedDailyOutflowUsdc: projectedDaily,
+    daysUntilDepletion,
+    projectedBalanceUsdc,
+    confidenceBandUsdc: {
+      low: projectedBalanceUsdc - bandWidth,
+      high: projectedBalanceUsdc + bandWidth,
+    },
+  };
+}
+
+/**
+ * Evaluates a forecast against alert thresholds and returns any alerts that
+ * should be emitted to operators and funders.
+ */
+export function evaluateDepletionAlerts(
+  forecast: LiquidityForecast,
+  thresholds: DepletionAlertThresholds = {},
+): DepletionAlert[] {
+  const thresholdDays = thresholds.depletionWithinDays ?? DEFAULT_DEPLETION_ALERT_DAYS;
+  const alerts: DepletionAlert[] = [];
+
+  if (
+    forecast.daysUntilDepletion !== null &&
+    forecast.daysUntilDepletion <= thresholdDays
+  ) {
+    const severity: DepletionAlertSeverity =
+      forecast.daysUntilDepletion <= Math.max(1, Math.floor(thresholdDays / 2))
+        ? "critical"
+        : "warning";
+    alerts.push({
+      severity,
+      poolId: forecast.poolId,
+      daysUntilDepletion: forecast.daysUntilDepletion,
+      projectedBalanceUsdc: forecast.projectedBalanceUsdc,
+      thresholdDays,
+      message: `Pool ${forecast.poolId} projected to deplete in ${forecast.daysUntilDepletion.toFixed(
+        1,
+      )} days (threshold ${thresholdDays} days).`,
+    });
+  }
+
+  if (
+    thresholds.minimumBalanceUsdc !== undefined &&
+    forecast.projectedBalanceUsdc < thresholds.minimumBalanceUsdc
+  ) {
+    alerts.push({
+      severity: "warning",
+      poolId: forecast.poolId,
+      daysUntilDepletion: forecast.daysUntilDepletion,
+      projectedBalanceUsdc: forecast.projectedBalanceUsdc,
+      thresholdDays,
+      message: `Pool ${forecast.poolId} projected balance ${forecast.projectedBalanceUsdc.toFixed(
+        2,
+      )} USDC below minimum ${thresholds.minimumBalanceUsdc} USDC.`,
+    });
+  }
+
+  return alerts;
+}
+
+export interface DepletionAlertSink {
+  operatorAlert?: (alert: DepletionAlert) => Promise<void> | void;
+  funderAlert?: (alert: DepletionAlert) => Promise<void> | void;
+}
+
+/**
+ * Runs forecasts for each pool, evaluates thresholds, and dispatches alerts to
+ * operator and funder sinks. Returns all alerts emitted.
+ */
+export async function emitDepletionAlerts(
+  forecasts: LiquidityForecast[],
+  thresholds: DepletionAlertThresholds,
+  sinks: DepletionAlertSink,
+): Promise<DepletionAlert[]> {
+  const emitted: DepletionAlert[] = [];
+  for (const forecast of forecasts) {
+    const alerts = evaluateDepletionAlerts(forecast, thresholds);
+    for (const alert of alerts) {
+      emitted.push(alert);
+      await sinks.operatorAlert?.(alert);
+      await sinks.funderAlert?.(alert);
+    }
+  }
+  return emitted;
+}
+
+/**
  * Version of the payout memo scheme (issue #900). Bumping this changes every
  * derived memo, so reconciliation must keep decoding older versions.
  */

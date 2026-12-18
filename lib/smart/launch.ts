@@ -30,6 +30,75 @@ export type SmartLaunchParams = {
   launch: string;
 };
 
+/**
+ * Issue #1071: how the launch was initiated. Embedded partner contexts
+ * (iframes / popups) are storage-partitioned by modern browsers, so the
+ * launch state cookie must be `Partitioned` (CHIPS) there while top-level
+ * navigation keeps the plain, unpartitioned cookie.
+ */
+export type SmartLaunchContext = "top-level" | "embedded";
+
+export type SmartLaunchCookieOptions = {
+  name: string;
+  value: string;
+  maxAge: number;
+  partitioned: boolean;
+  sameSite: "Lax" | "None";
+  secure: boolean;
+};
+
+/**
+ * Determines whether a launch request originates from an embedded partner
+ * context. `Sec-Fetch-Dest: iframe` / `embed` / `frame` and the presence of
+ * `Sec-Fetch-Site: cross-site` are the signals browsers give us; anything
+ * else (including missing headers) is treated as top-level navigation so we
+ * never weaken the default.
+ */
+export function detectLaunchContext(headers: Headers): SmartLaunchContext {
+  const dest = headers.get("sec-fetch-dest")?.toLowerCase();
+  if (dest === "iframe" || dest === "frame" || dest === "embed") {
+    return "embedded";
+  }
+  return "top-level";
+}
+
+/**
+ * Builds the per-launch state cookie attributes. Embedded launches get a
+ * CHIPS (`Partitioned`) cookie with `SameSite=None; Secure` so it survives
+ * third-party cookie blocking inside the partner iframe; top-level launches
+ * keep `SameSite=Lax` and are not partitioned.
+ */
+export function buildLaunchCookieOptions(params: {
+  name: string;
+  value: string;
+  context: SmartLaunchContext;
+  maxAge?: number;
+}): SmartLaunchCookieOptions {
+  const embedded = params.context === "embedded";
+  return {
+    name: params.name,
+    value: params.value,
+    maxAge: params.maxAge ?? STATE_TTL_SECONDS,
+    partitioned: embedded,
+    sameSite: embedded ? "None" : "Lax",
+    secure: true,
+  };
+}
+
+/** Serializes launch cookie options into a `Set-Cookie` header value. */
+export function serializeLaunchCookie(options: SmartLaunchCookieOptions): string {
+  const parts = [
+    `${options.name}=${options.value}`,
+    "Path=/",
+    "HttpOnly",
+    `Max-Age=${options.maxAge}`,
+    `SameSite=${options.sameSite}`,
+  ];
+  if (options.secure) parts.push("Secure");
+  if (options.partitioned) parts.push("Partitioned");
+  return parts.join("; ");
+}
+
 const LAUNCH_TOKEN_PATTERN = /^[A-Za-z0-9._~-]{1,512}$/;
 const STATE_TTL_SECONDS = 10 * 60;
 
@@ -126,6 +195,7 @@ function sign(payload: string): string {
 export function createLaunchState(
   params: SmartLaunchParams,
   now: number = Date.now(),
+  context: SmartLaunchContext = "top-level",
 ): string {
   const payload = Buffer.from(
     JSON.stringify({
@@ -133,13 +203,17 @@ export function createLaunchState(
       launch: params.launch,
       nonce: randomBytes(16).toString("base64url"),
       exp: Math.floor(now / 1000) + STATE_TTL_SECONDS,
+      ctx: context,
     }),
     "utf8",
   ).toString("base64url");
   return `${payload}.${sign(payload)}`;
 }
 
-export type VerifiedLaunchState = SmartLaunchParams & { nonce: string };
+export type VerifiedLaunchState = SmartLaunchParams & {
+  nonce: string;
+  context: SmartLaunchContext;
+};
 
 /** Verifies a `state` value produced by createLaunchState(). */
 export function verifyLaunchState(
@@ -175,7 +249,12 @@ export function verifyLaunchState(
   if (!isHttpsUrl(value.iss)) return null;
   if (!LAUNCH_TOKEN_PATTERN.test(value.launch)) return null;
 
-  return { iss: value.iss, launch: value.launch, nonce: value.nonce };
+  // Older states (issued before #1071) carry no `ctx`; treat them as
+  // top-level so existing in-flight launches keep working.
+  const context: SmartLaunchContext =
+    value.ctx === "embedded" ? "embedded" : "top-level";
+
+  return { iss: value.iss, launch: value.launch, nonce: value.nonce, context };
 }
 
 /** Builds the EHR authorization URL for an EHR launch. */

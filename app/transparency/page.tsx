@@ -2,6 +2,10 @@ import type { Metadata } from "next";
 import Link from "next/link";
 import fs from "node:fs";
 import path from "node:path";
+import {
+  getAggregateLiquidityForecast,
+  type AggregateLiquidityForecast,
+} from "@/lib/stellar/payout-indexer/funder-report";
 
 export const metadata: Metadata = {
   title: "Transparency Report | Health Data Platform",
@@ -52,9 +56,32 @@ function shortHash(hash: string): string {
   return `${hash.slice(0, 16)}…${hash.slice(-8)}`;
 }
 
+function formatCurrency(amount: number): string {
+  return amount.toLocaleString("en-US", {
+    style: "currency",
+    currency: "USD",
+    maximumFractionDigits: 0,
+  });
+}
+
+function formatDays(days: number | null): string {
+  if (days === null || !Number.isFinite(days)) return "Not projected";
+  if (days <= 0) return "Depleted";
+  return `${Math.round(days)} day${Math.round(days) === 1 ? "" : "s"}`;
+}
+
+function loadAggregateForecast(): AggregateLiquidityForecast | null {
+  try {
+    return getAggregateLiquidityForecast();
+  } catch {
+    return null;
+  }
+}
+
 export default function TransparencyPage() {
   const reports = loadReports();
   const latest = reports[0];
+  const forecast = loadAggregateForecast();
 
   return (
     <main className="mx-auto max-w-4xl px-4 py-12 sm:px-6 lg:px-8">
@@ -166,6 +193,137 @@ export default function TransparencyPage() {
           <p className="mt-4 rounded-md border border-gray-200 bg-gray-50 p-4 text-gray-700">
             No transparency report has been published yet. Reports are generated
             quarterly from system data.
+          </p>
+        )}
+      </section>
+
+      <section aria-labelledby="liquidity-heading" className="mb-12">
+        <h2
+          id="liquidity-heading"
+          className="text-2xl font-semibold text-gray-900"
+        >
+          Incentive pool liquidity forecast
+        </h2>
+        <p className="mt-2 text-gray-700">
+          Aggregate forecast of the incentive pool across all funders, derived
+          from open visit requests, pending payout intents, and challenge-window
+          holds. Per-funder-pool forecasts are available to administrators only.
+        </p>
+
+        {forecast ? (
+          <article className="mt-4 rounded-lg border border-gray-200 bg-white p-6 shadow-sm">
+            <dl className="grid grid-cols-1 gap-4 sm:grid-cols-2">
+              <div>
+                <dt className="text-sm font-medium text-gray-500">
+                  Committed liability (held and approved)
+                </dt>
+                <dd className="mt-1 text-lg font-semibold text-gray-900">
+                  {formatCurrency(forecast.committedLiability)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-sm font-medium text-gray-500">
+                  Expected liability (pending verifications)
+                </dt>
+                <dd className="mt-1 text-lg font-semibold text-gray-900">
+                  {formatCurrency(forecast.expectedLiability)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-sm font-medium text-gray-500">
+                  Projected balance in 14 days
+                </dt>
+                <dd className="mt-1 text-lg font-semibold text-gray-900">
+                  {formatCurrency(forecast.projectedBalance14d)}
+                </dd>
+              </div>
+              <div>
+                <dt className="text-sm font-medium text-gray-500">
+                  Projected time to depletion
+                </dt>
+                <dd className="mt-1 text-lg font-semibold text-gray-900">
+                  {formatDays(forecast.projectedDaysToDepletion)}
+                </dd>
+              </div>
+            </dl>
+
+            <div className="mt-6">
+              <h3 className="text-sm font-semibold text-gray-900">
+                Confidence band (14-day projection)
+              </h3>
+              <p className="mt-1 text-sm text-gray-700">
+                Low {formatCurrency(forecast.confidenceBand14d.low)} · Expected{" "}
+                {formatCurrency(forecast.confidenceBand14d.expected)} · High{" "}
+                {formatCurrency(forecast.confidenceBand14d.high)}
+              </p>
+            </div>
+
+            <div className="mt-6">
+              <h3 className="text-sm font-semibold text-gray-900">
+                Daily forecast
+              </h3>
+              <div className="mt-2 overflow-x-auto">
+                <table className="min-w-full divide-y divide-gray-200 text-sm">
+                  <thead>
+                    <tr className="text-left text-gray-500">
+                      <th scope="col" className="py-2 pr-4 font-medium">
+                        Date
+                      </th>
+                      <th scope="col" className="py-2 pr-4 font-medium">
+                        Inflow
+                      </th>
+                      <th scope="col" className="py-2 pr-4 font-medium">
+                        Outflow
+                      </th>
+                      <th scope="col" className="py-2 pr-4 font-medium">
+                        Projected balance
+                      </th>
+                    </tr>
+                  </thead>
+                  <tbody className="divide-y divide-gray-100">
+                    {forecast.daily.map((day) => (
+                      <tr key={day.date}>
+                        <td className="py-2 pr-4 text-gray-900">
+                          <time dateTime={day.date}>{day.date}</time>
+                        </td>
+                        <td className="py-2 pr-4 text-gray-700">
+                          {formatCurrency(day.inflow)}
+                        </td>
+                        <td className="py-2 pr-4 text-gray-700">
+                          {formatCurrency(day.outflow)}
+                        </td>
+                        <td className="py-2 pr-4 text-gray-900">
+                          {formatCurrency(day.projectedBalance)}
+                        </td>
+                      </tr>
+                    ))}
+                  </tbody>
+                </table>
+              </div>
+            </div>
+
+            <div className="mt-6 rounded-md bg-gray-50 p-4 text-sm text-gray-700">
+              <p>
+                <span className="font-semibold text-gray-900">
+                  Depletion risk:
+                </span>{" "}
+                {forecast.depletionAlert
+                  ? "Projected depletion within 14 days. Operators and funders have been alerted to top up the pool."
+                  : "No depletion projected within the next 14 days."}
+              </p>
+              <p className="mt-2">
+                <span className="font-semibold text-gray-900">
+                  Back-test error:
+                </span>{" "}
+                Mean absolute percentage error of{" "}
+                {(forecast.backtestMape * 100).toFixed(1)}% over the
+                back-test window.
+              </p>
+            </div>
+          </article>
+        ) : (
+          <p className="mt-4 rounded-md border border-gray-200 bg-gray-50 p-4 text-gray-700">
+            No aggregate liquidity forecast is available yet.
           </p>
         )}
       </section>

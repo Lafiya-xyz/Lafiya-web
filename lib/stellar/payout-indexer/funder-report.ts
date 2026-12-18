@@ -39,6 +39,52 @@ export interface PoolReportRow {
   payoutsCount: number;
 }
 
+/**
+ * Confidence band for a forecasted amount, in stroops (issue #1065).
+ * `low` <= `expected` <= `high`.
+ */
+export interface ForecastBand {
+  lowStroops: string;
+  expectedStroops: string;
+  highStroops: string;
+}
+
+/**
+ * Aggregate (public) liquidity forecast for the incentive pool. Contains no
+ * per-funder or per-pool detail so it is safe to publish in transparency views.
+ */
+export interface AggregateForecastSummary {
+  /** ISO date (YYYY-MM-DD) the forecast was computed for. */
+  asOf: string;
+  /** Committed liability: held + approved payouts, in stroops. */
+  committedLiabilityStroops: string;
+  /** Expected liability: pending verifications x conversion rate x rate card, in stroops. */
+  expectedLiabilityStroops: string;
+  /** Forecast daily outflow band, in stroops. */
+  dailyOutflow: ForecastBand;
+  /** Forecast daily inflow band, in stroops. */
+  dailyInflow: ForecastBand;
+  /** Projected depletion date (YYYY-MM-DD), or null if no depletion is projected. */
+  projectedDepletionDate: string | null;
+  /** True when projected depletion falls within the alert horizon (default 14 days). */
+  depletionAlert: boolean;
+  /** Back-tested mean absolute percentage error of the outflow model, as a decimal string. */
+  backtestMape: string;
+}
+
+/**
+ * Per-pool forecast, admin-only. Extends the pool usage row with forecast
+ * figures so operators can see which funder pool is at risk.
+ */
+export interface PoolForecastRow extends PoolReportRow {
+  committedLiabilityStroops: string;
+  expectedLiabilityStroops: string;
+  dailyOutflow: ForecastBand;
+  dailyInflow: ForecastBand;
+  projectedDepletionDate: string | null;
+  depletionAlert: boolean;
+}
+
 export interface FunderReport {
   schemaVersion: number;
   /** UTC period, e.g. "2026-09" for a calendar month. */
@@ -47,6 +93,10 @@ export interface FunderReport {
   rows: RegionPayoutRow[];
   /** Present only when the caller supplies pool usage; sorted by poolId. */
   pools?: PoolReportRow[];
+  /** Public aggregate forecast; safe for transparency views. */
+  aggregateForecast?: AggregateForecastSummary;
+  /** Admin-only per-pool forecasts; sorted by poolId. */
+  poolForecasts?: PoolForecastRow[];
 }
 
 export interface RawSettlementRecord {
@@ -68,11 +118,111 @@ export interface RawSettlementRecord {
  *    `canonicalReportBytes`) so re-running generation for the same period
  *    and inputs produces an identical signature.
  */
+export interface ForecastInput {
+  /** ISO date (YYYY-MM-DD) the forecast is computed for. */
+  asOf: string;
+  /** Committed liability (held + approved payouts) in stroops. */
+  committedLiabilityStroops: string;
+  /** Expected liability (pending verifications x conversion x rate card) in stroops. */
+  expectedLiabilityStroops: string;
+  /** Forecast daily outflow band in stroops. */
+  dailyOutflow: ForecastBand;
+  /** Forecast daily inflow band in stroops. */
+  dailyInflow: ForecastBand;
+  /** Back-tested MAPE of the outflow model, as a decimal string (e.g. "0.12"). */
+  backtestMape: string;
+  /** Alert horizon in days; defaults to 14. */
+  alertHorizonDays?: number;
+}
+
+export interface PoolForecastInput extends ForecastInput {
+  poolId: string;
+}
+
+export interface ForecastOptions {
+  aggregate?: ForecastInput;
+  perPool?: PoolForecastInput[];
+}
+
+const DEFAULT_ALERT_HORIZON_DAYS = 14;
+const MS_PER_DAY = 24 * 60 * 60 * 1000;
+
+function parseIsoDate(date: string): number {
+  const ms = Date.parse(`${date}T00:00:00Z`);
+  if (Number.isNaN(ms)) {
+    throw new Error(`invalid ISO date: ${date}`);
+  }
+  return ms;
+}
+
+/**
+ * Projects the depletion date from the current balance and the expected net
+ * daily burn (outflow - inflow). Returns null when the pool is not depleting.
+ */
+export function projectDepletionDate(
+  balanceStroops: bigint,
+  dailyOutflowStroops: bigint,
+  dailyInflowStroops: bigint,
+  asOf: string,
+): string | null {
+  const netBurn = dailyOutflowStroops - dailyInflowStroops;
+  if (netBurn <= 0n) return null;
+  if (balanceStroops <= 0n) return asOf;
+  // Ceiling division so a partial day still counts as a day of runway.
+  const days = (balanceStroops + netBurn - 1n) / netBurn;
+  const depletionMs = parseIsoDate(asOf) + Number(days) * MS_PER_DAY;
+  return new Date(depletionMs).toISOString().slice(0, 10);
+}
+
+function isWithinAlertHorizon(depletionDate: string | null, asOf: string, horizonDays: number): boolean {
+  if (depletionDate === null) return false;
+  const days = (parseIsoDate(depletionDate) - parseIsoDate(asOf)) / MS_PER_DAY;
+  return days <= horizonDays;
+}
+
+function buildAggregateForecast(input: ForecastInput, balanceStroops: bigint): AggregateForecastSummary {
+  const outflow = parseStroops(input.dailyOutflow.expectedStroops);
+  const inflow = parseStroops(input.dailyInflow.expectedStroops);
+  const projectedDepletionDate = projectDepletionDate(balanceStroops, outflow, inflow, input.asOf);
+  const horizon = input.alertHorizonDays ?? DEFAULT_ALERT_HORIZON_DAYS;
+  return {
+    asOf: input.asOf,
+    committedLiabilityStroops: input.committedLiabilityStroops,
+    expectedLiabilityStroops: input.expectedLiabilityStroops,
+    dailyOutflow: input.dailyOutflow,
+    dailyInflow: input.dailyInflow,
+    projectedDepletionDate,
+    depletionAlert: isWithinAlertHorizon(projectedDepletionDate, input.asOf, horizon),
+    backtestMape: input.backtestMape,
+  };
+}
+
+function buildPoolForecastRow(
+  pool: PoolUsageRow,
+  input: PoolForecastInput,
+): PoolForecastRow {
+  const remaining = parseStroops(pool.remainingStroops);
+  const outflow = parseStroops(input.dailyOutflow.expectedStroops);
+  const inflow = parseStroops(input.dailyInflow.expectedStroops);
+  const projectedDepletionDate = projectDepletionDate(remaining, outflow, inflow, input.asOf);
+  const horizon = input.alertHorizonDays ?? DEFAULT_ALERT_HORIZON_DAYS;
+  return {
+    ...pool,
+    committedLiabilityStroops: input.committedLiabilityStroops,
+    expectedLiabilityStroops: input.expectedLiabilityStroops,
+    dailyOutflow: input.dailyOutflow,
+    dailyInflow: input.dailyInflow,
+    projectedDepletionDate,
+    depletionAlert: isWithinAlertHorizon(projectedDepletionDate, input.asOf, horizon),
+  };
+}
+
 export function buildFunderReport(
   period: string,
   records: RawSettlementRecord[],
   generatedAt: Date = new Date(),
   poolUsage: PoolUsageRow[] = [],
+  forecast: ForecastOptions = {},
 ): FunderReport {
   if (!/^\d{4}-\d{2}$/.test(period)) {
     throw new Error(`period must be a UTC "YYYY-MM" string, got: ${period}`);
@@ -103,13 +253,56 @@ export function buildFunderReport(
       };
     });
 
+  const poolRows = poolUsage.length > 0 ? buildPoolReportRows(poolUsage) : undefined;
+
+  let aggregateForecast: AggregateForecastSummary | undefined;
+  if (forecast.aggregate) {
+    const totalRemaining = poolRows
+      ? sumStroops(poolRows.map((p) => parseStroops(p.remainingStroops)))
+      : parseStroops(forecast.aggregate.committedLiabilityStroops) * 0n;
+    aggregateForecast = buildAggregateForecast(forecast.aggregate, totalRemaining);
+  }
+
+  let poolForecasts: PoolForecastRow[] | undefined;
+  if (forecast.perPool && forecast.perPool.length > 0 && poolRows) {
+    const byId = new Map(poolRows.map((p) => [p.poolId, p]));
+    poolForecasts = forecast.perPool
+      .filter((pf) => byId.has(pf.poolId))
+      .map((pf) => buildPoolForecastRow(byId.get(pf.poolId) as PoolReportRow, pf))
+      .sort((a, b) => (a.poolId < b.poolId ? -1 : a.poolId > b.poolId ? 1 : 0));
+  }
+
   return {
     schemaVersion: FUNDER_REPORT_SCHEMA_VERSION,
     period,
     generatedAt: generatedAt.toISOString(),
     rows,
-    ...(poolUsage.length > 0 ? { pools: buildPoolReportRows(poolUsage) } : {}),
+    ...(poolRows ? { pools: poolRows } : {}),
+    ...(aggregateForecast ? { aggregateForecast } : {}),
+    ...(poolForecasts ? { poolForecasts } : {}),
   };
+}
+
+/**
+ * Public transparency view of a report: aggregate rows plus the aggregate
+ * forecast only. Per-pool forecasts and pool usage are stripped so funder
+ * identities and per-pool balances never leak into public views.
+ */
+export function toPublicTransparencyView(report: FunderReport): FunderReport {
+  return {
+    schemaVersion: report.schemaVersion,
+    period: report.period,
+    generatedAt: report.generatedAt,
+    rows: report.rows,
+    ...(report.aggregateForecast ? { aggregateForecast: report.aggregateForecast } : {}),
+  };
+}
+
+/**
+ * Admin view of a report: includes per-pool usage and per-pool forecasts.
+ */
+export function toAdminView(report: FunderReport): FunderReport {
+  return { ...report };
 }
 
 /** JSON serialization with stable key ordering (used for both output and the signed byte stream). */

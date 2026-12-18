@@ -212,6 +212,9 @@ self.addEventListener("activate", (event) => {
       // Issue #873: wipe an expired responder shift vault even if the tab
       // that started it was closed.
       await wipeIfExpired(openVaultStore()).catch(() => {});
+      // Issue #1070: seed the clock anchor from any persisted value so a
+      // regression across worker restarts is still detected.
+      await readClockAnchor().catch(() => null);
       if (self.registration.navigationPreload) {
         await self.registration.navigationPreload.enable(NAVIGATION_PRELOAD_HEADER);
       }
@@ -241,6 +244,112 @@ self.addEventListener("message", (event) => {
   }
 });
 
+// Clock-skew-tolerant offline expiry (issue #1070).
+//
+// Offline freshness must not depend on the device wall clock: cheap phones
+// have wrong clocks and an attacker can set the clock back to keep a revoked
+// or expired card alive. We therefore anchor expiry to the signed server
+// timestamp captured at caching time (`signedAt`) plus monotonic elapsed time
+// (`performance.now()`), and persist the last seen max(server time, device
+// time) so a clock regression is detected and treated as "time unknown".
+const CLOCK_ANCHOR_CACHE = "lafiya-clock-anchor-v1";
+const CLOCK_ANCHOR_KEY = "/__lafiya_clock_anchor__";
+
+function readMonotonicNow() {
+  try {
+    if (typeof performance !== "undefined" && typeof performance.now === "function") {
+      return performance.now();
+    }
+  } catch {
+    // Fall through to null: monotonic clock unavailable.
+  }
+  return null;
+}
+
+async function readClockAnchor() {
+  try {
+    const cache = await caches.open(CLOCK_ANCHOR_CACHE);
+    const response = await cache.match(CLOCK_ANCHOR_KEY);
+    if (!response) return null;
+    const data = await response.json().catch(() => null);
+    if (!data || typeof data !== "object") return null;
+    const serverMs = Number(data.serverMs);
+    const deviceMs = Number(data.deviceMs);
+    if (!Number.isFinite(serverMs) || !Number.isFinite(deviceMs)) return null;
+    const monotonicMs =
+      data.monotonicMs === null || data.monotonicMs === undefined
+        ? null
+        : Number(data.monotonicMs);
+    return {
+      serverMs,
+      deviceMs,
+      monotonicMs: Number.isFinite(monotonicMs) ? monotonicMs : null,
+    };
+  } catch {
+    return null;
+  }
+}
+
+async function persistClockAnchor(serverMs, deviceMs) {
+  try {
+    const cache = await caches.open(CLOCK_ANCHOR_CACHE);
+    const monotonicMs = readMonotonicNow();
+    await cache.put(
+      CLOCK_ANCHOR_KEY,
+      new Response(
+        JSON.stringify({
+          serverMs,
+          deviceMs,
+          monotonicMs: monotonicMs === null ? null : monotonicMs,
+        }),
+        { headers: { "Content-Type": "application/json" } },
+      ),
+    );
+  } catch {
+    // Best effort: the envelope's own anchor still bounds validity.
+  }
+}
+
+// Records the signed server time and device wall clock at caching time and
+// persists the running maximum so later clock regressions are detectable.
+async function recordClockAnchor(signedAt) {
+  const serverMs = Date.parse(signedAt);
+  if (!Number.isFinite(serverMs)) return;
+  const deviceMs = Date.now();
+  const previous = await readClockAnchor();
+  const maxServer = previous ? Math.max(previous.serverMs, serverMs) : serverMs;
+  const maxDevice = previous ? Math.max(previous.deviceMs, deviceMs) : deviceMs;
+  await persistClockAnchor(maxServer, maxDevice);
+}
+
+// Returns true when the device clock has moved backwards relative to the last
+// persisted maximum, meaning wall-clock-based freshness cannot be trusted.
+async function isClockRegressed() {
+  const previous = await readClockAnchor();
+  if (!previous) return false;
+  return Date.now() < previous.deviceMs;
+}
+
+// Computes the effective "now" for expiry decisions. When the device clock is
+// trustworthy we use it; when it has regressed we fall back to the signed
+// server anchor plus monotonic elapsed time, and if that is unavailable we
+// return null so callers treat time as unknown (never "fresh").
+async function resolveEffectiveNow(envelope) {
+  const deviceNow = Date.now();
+  const regressed = await isClockRegressed();
+  if (!regressed) return deviceNow;
+
+  const anchorMs = envelope ? Date.parse(envelope.signedAt) : NaN;
+  const monotonicNow = readMonotonicNow();
+  if (!Number.isFinite(anchorMs) || monotonicNow === null) return null;
+  const anchor = await readClockAnchor();
+  const monotonicBase =
+    anchor && Number.isFinite(anchor.monotonicMs) ? anchor.monotonicMs : null;
+  if (monotonicBase === null) return anchorMs;
+  const elapsed = Math.max(0, monotonicNow - monotonicBase);
+  return anchorMs + elapsed;
+}
+
 async function storeEnvelope(cacheKey, envelope, secret) {
   const record = await encryptOfflineEnvelope(envelope, secret, cacheKey);
   if (!record) return false;
@@ -263,6 +372,7 @@ async function storeEnvelope(cacheKey, envelope, secret) {
       size: bytes.byteLength,
     });
     await cache.put(request, new Response(bytes, { headers }));
+    await recordClockAnchor(envelope.signedAt);
     return true;
   });
 }
@@ -309,9 +419,16 @@ function withConnectivityBanner(html, state) {
 }
 
 async function cacheCardResponse(networkResponse, cacheKey, cacheRequest, secret) {
+  // Prefer the signed server timestamp carried by the response; fall back to
+  // the current time only when the server did not provide one.
+  const signedAtHeader = networkResponse.headers.get("x-lafiya-signed-at");
+  const signedAt =
+    signedAtHeader && Number.isFinite(Date.parse(signedAtHeader))
+      ? signedAtHeader
+      : new Date().toISOString();
   const envelope = await createOfflineEnvelope(
     await networkResponse.clone().text(),
-    new Date().toISOString(),
+    signedAt,
   );
   if (!cacheRequest) return;
   const cache = await caches.open(CARD_CACHE);
@@ -334,14 +451,21 @@ async function serveCachedEnvelope(event, cacheKey, cacheRequest, secret, state)
   const cached = cacheRequest ? await cache.match(cacheRequest) : undefined;
   const record = cached ? await cached.json().catch(() => null) : null;
   const envelope = await decryptOfflineEnvelope(record, secret, cacheKey);
+  const effectiveNow = await resolveEffectiveNow(envelope);
   const validation = await validateOfflineEnvelope(
     envelope,
-    new Date().toISOString(),
+    effectiveNow === null ? null : new Date(effectiveNow).toISOString(),
   );
   if (!validation.valid && cached) event.waitUntil(cache.delete(cacheRequest));
-  const html = validation.valid
-    ? renderOfflineEnvelope(envelope)
-    : renderOfflineEnvelope(null, validation.reason);
+  // When time is unknown we must never present the card as "fresh"; the
+  // renderer is told so it can show the prominent freshness-unknown state.
+  const html =
+    validation.valid && effectiveNow !== null
+      ? renderOfflineEnvelope(envelope)
+      : renderOfflineEnvelope(
+          null,
+          validation.reason || (effectiveNow === null ? "time_unknown" : undefined),
+        );
   return new Response(withConnectivityBanner(html, state), {
     status: 200,
     headers: { "Content-Type": "text/html; charset=utf-8" },

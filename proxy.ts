@@ -16,6 +16,27 @@ import type { Database } from "@/lib/supabase/types";
 const PROTECTED_PREFIXES = ["/profile"];
 const AUTH_ONLY_PATHS = ["/signin", "/signup"];
 
+// Issue #1071: card views may be embedded by explicitly allowlisted partner
+// origins (clinic portals, EHR launch contexts). `frame-ancestors` stays
+// `'none'` by default; only origins listed in this env var are permitted.
+// Format: comma-separated origins, e.g. "https://portal.example.com,https://ehr.example.org".
+function getPartnerFrameAncestors(): string[] {
+  const raw = process.env.PARTNER_FRAME_ANCESTORS ?? "";
+  return raw
+    .split(",")
+    .map((origin) => origin.trim())
+    .filter((origin) => /^https?:\/\/[^\s;'"]+$/i.test(origin));
+}
+
+// Issue #1071: view-session cookies must be CHIPS-partitioned when the card
+// is rendered inside a partner iframe so the browser keeps them scoped to the
+// top-level partner site. Only applied to cookies that are not already
+// partitioned and only when the request is actually embedded.
+function isEmbeddedRequest(request: NextRequest): boolean {
+  const dest = request.headers.get("sec-fetch-dest");
+  return dest === "iframe" || dest === "frame" || dest === "embed" || dest === "object";
+}
+
 // Roles are stored in app_metadata, which can only be written by the service
 // role. Never trust user_metadata here — it is user-writable.
 const ADMIN_ROLES = ["operator", "reviewer", "finance"] as const;
@@ -52,8 +73,17 @@ export async function proxy(request: NextRequest) {
             request.cookies.set(name, value),
           );
           response = NextResponse.next({ request });
+          const embedded = isEmbeddedRequest(request);
           cookiesToSet.forEach(({ name, value, options }) =>
-            response.cookies.set(name, value, options),
+            response.cookies.set(name, value, {
+              ...options,
+              // CHIPS: partition view-session cookies in embedded contexts so
+              // they survive third-party cookie blocking without leaking
+              // across top-level sites.
+              ...(embedded && !options?.partitioned
+                ? { partitioned: true, sameSite: options?.sameSite ?? "none", secure: true }
+                : {}),
+            }),
           );
         },
       },
@@ -123,9 +153,17 @@ export async function proxy(request: NextRequest) {
       "Reporting-Endpoints",
       `${CSP_REPORT_ENDPOINT_NAME}="${reportUri}"`,
     );
+    // Issue #1071: `frame-ancestors` remains `'none'` unless a partner origin
+    // allowlist is explicitly configured. Allowlisted partners may embed the
+    // card; every other origin is still blocked.
+    const partnerAncestors = getPartnerFrameAncestors();
+    const frameAncestors =
+      partnerAncestors.length > 0
+        ? `'self' ${partnerAncestors.join(" ")}`
+        : "'none'";
     response.headers.set(
       "Content-Security-Policy",
-      `default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors 'none'; object-src 'none'; connect-src 'self'; img-src 'self' data: blob: https://*.supabase.co http://127.0.0.1:54321; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; report-to ${CSP_REPORT_ENDPOINT_NAME}; report-uri ${reportUri}`,
+      `default-src 'self'; base-uri 'none'; form-action 'self'; frame-ancestors ${frameAncestors}; object-src 'none'; connect-src 'self'; img-src 'self' data: blob: https://*.supabase.co http://127.0.0.1:54321; style-src 'self' 'unsafe-inline'; script-src 'self' 'unsafe-inline'; report-to ${CSP_REPORT_ENDPOINT_NAME}; report-uri ${reportUri}`,
     );
   }
   const isProtected = PROTECTED_PREFIXES.some(
