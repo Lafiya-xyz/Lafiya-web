@@ -280,8 +280,7 @@ export async function getOutboxLag(): Promise<OutboxLag> {
   const admin = createWorkloadClient("outbox_dispatcher");
 
   const { data, error } = await admin
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    .from("outbox" as any)
+    .from("outbox")
     .select("created_at")
     .is("dispatched_at", null)
     .order("created_at", { ascending: true })
@@ -292,14 +291,14 @@ export async function getOutboxLag(): Promise<OutboxLag> {
     return { lagMs: null, pendingCount: 0 };
   }
 
-  if (!data || (data as unknown[]).length === 0) {
+  if (!data || data.length === 0) {
     return { lagMs: 0, pendingCount: 0 };
   }
 
-  const oldest = new Date((data as Array<{ created_at: string }>)[0].created_at).getTime();
+  const oldest = new Date(data[0].created_at).getTime();
   return {
     lagMs: Date.now() - oldest,
-    pendingCount: (data as unknown[]).length,
+    pendingCount: data.length,
   };
 }
 
