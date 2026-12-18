@@ -136,3 +136,78 @@ export const VISIT_STATUS_LABELS: Record<VisitRequestStatus, string> = {
   declined: "Request declined",
   expired: "Request expired",
 };
+
+/**
+ * Issue #1065: aggregate verification demand for liquidity forecasting.
+ * Counts only — no patient identifiers, contact details or LGA breakdowns.
+ */
+export type VerificationDemandSummary = {
+  /** Requests still open (requested, matched or scheduled). */
+  open_count: number;
+  /** Open requests broken down by status. */
+  open_by_status: Record<VisitRequestStatus, number>;
+  /** Closed requests that reached `verified` (conversion numerator). */
+  verified_count: number;
+  /** Closed requests that reached `declined` or `expired`. */
+  unsuccessful_count: number;
+  /** Closed requests in total (conversion denominator). */
+  closed_count: number;
+  /**
+   * Historic conversion rate: verified / closed. `null` when there is no
+   * closed history yet, so callers can fall back to a configured default.
+   */
+  conversion_rate: number | null;
+};
+
+export function summarizeVerificationDemand(
+  requests: readonly VisitRequest[],
+): VerificationDemandSummary {
+  const open_by_status = Object.fromEntries(
+    VISIT_REQUEST_STATUSES.map((s) => [s, 0]),
+  ) as Record<VisitRequestStatus, number>;
+
+  let open_count = 0;
+  let verified_count = 0;
+  let unsuccessful_count = 0;
+
+  for (const r of requests) {
+    open_by_status[r.status] += 1;
+    if (isClosedVisitStatus(r.status)) {
+      if (r.status === "verified") verified_count += 1;
+      else unsuccessful_count += 1;
+    } else {
+      open_count += 1;
+    }
+  }
+
+  const closed_count = verified_count + unsuccessful_count;
+  return {
+    open_count,
+    open_by_status,
+    verified_count,
+    unsuccessful_count,
+    closed_count,
+    conversion_rate: closed_count > 0 ? verified_count / closed_count : null,
+  };
+}
+
+/**
+ * Counts open requests created within the trailing `windowDays` of `asOf`,
+ * used as the short-term demand signal for the daily forecast.
+ */
+export function countOpenRequestsInWindow(
+  requests: readonly VisitRequest[],
+  asOf: Date,
+  windowDays: number,
+): number {
+  const end = asOf.getTime();
+  const start = end - windowDays * 24 * 60 * 60 * 1000;
+  let count = 0;
+  for (const r of requests) {
+    if (isClosedVisitStatus(r.status)) continue;
+    const created = Date.parse(r.created_at);
+    if (Number.isNaN(created)) continue;
+    if (created >= start && created <= end) count += 1;
+  }
+  return count;
+}

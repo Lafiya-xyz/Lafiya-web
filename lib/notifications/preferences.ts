@@ -8,7 +8,12 @@
 
 import type { NotificationChannel } from "./types";
 
-export type EventClass = "new_device_signin" | "break_glass_access" | "account_updates" | "reminders";
+export type EventClass =
+  | "new_device_signin"
+  | "break_glass_access"
+  | "account_updates"
+  | "reminders"
+  | "payout_settled";
 export type Priority = "mandatory" | "normal" | "low";
 
 export const DEFAULT_TIMEZONE = "Africa/Lagos"; // WAT, UTC+1, no DST
@@ -26,6 +31,11 @@ export const EVENT_CLASSES: Record<EventClass, { priority: Priority; label: stri
   },
   account_updates: { priority: "normal", label: "Account and CHW updates" },
   reminders: { priority: "low", label: "Reminders" },
+  payout_settled: {
+    priority: "normal",
+    label: "Payout receipts",
+    why: "A durable record of each payout you receive.",
+  },
 };
 
 export const TEMPLATE_CLASS: Record<string, EventClass> = {
@@ -34,7 +44,15 @@ export const TEMPLATE_CLASS: Record<string, EventClass> = {
   "chw.verification_complete": "account_updates",
   "chw.reattestation_requested": "reminders",
   "chw.certification_expiring": "account_updates",
+  "payout.settled": "payout_settled",
 };
+
+/**
+ * Templates that are transactional receipts: they are never batched and are
+ * routed over the transactional SMS path so they are not delayed by bulk
+ * campaigns. They still honour channel opt-outs and quiet hours.
+ */
+export const TRANSACTIONAL_TEMPLATES: ReadonlySet<string> = new Set(["payout.settled"]);
 
 export interface NotificationPreferences {
   timezone: string;
@@ -140,9 +158,17 @@ export function decide(
   if (!cls || EVENT_CLASSES[cls].priority === "mandatory") return "send";
   if (prefs.safetyMode) return "skip";
   if (prefs.channels[cls]?.[channel] === false) return "skip";
+  if (TRANSACTIONAL_TEMPLATES.has(template)) {
+    return inQuietHours(at, prefs) ? "defer" : "send";
+  }
   if (EVENT_CLASSES[cls].priority === "low" && prefs.batchLowPriority) return "batch";
   if (inQuietHours(at, prefs)) return "defer";
   return "send";
+}
+
+/** True when the template must be sent over the transactional SMS route. */
+export function isTransactional(template: string): boolean {
+  return TRANSACTIONAL_TEMPLATES.has(template);
 }
 
 export interface RenderedNotification {

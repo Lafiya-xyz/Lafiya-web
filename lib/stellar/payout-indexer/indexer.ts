@@ -1,5 +1,7 @@
 import { type LeaseRunner, unleasedRunner } from "@/lib/jobs/lease-runner";
 import { logError, logInfo, logWarn } from "@/lib/logging/logger";
+import type { OutboxEventInput } from "@/lib/outbox/types";
+import { buildTransactionShortLink } from "@/lib/url/shortLink";
 
 import type {
   AttestationSource,
@@ -42,6 +44,15 @@ export interface IndexerBatchPayload {
 
 const MAX_ATTEMPTS = 5;
 const VISIBILITY_TIMEOUT_SECONDS = 60;
+
+/**
+ * Deterministic idempotency key for the `payout.settled` outbox event.
+ * Derived from the settlement/transaction identity so indexer replays and
+ * at-least-once queue deliveries never enqueue duplicate SMS receipts.
+ */
+export function payoutSettledIdempotencyKey(transactionHash: string, recordHash: string): string {
+  return `payout.settled:${transactionHash}:${recordHash}`;
+}
 
 export class PayoutIndexer {
   constructor(
@@ -184,6 +195,31 @@ export class PayoutIndexer {
           evidenceRecorded: result.evidenceRecorded,
           reorgDetected: result.reorgDetected,
         });
+
+        // Emit a localized SMS receipt event once the payout settles. The
+        // deterministic idempotency key guarantees exactly one SMS per
+        // settlement even when the indexer replays a window.
+        if (result.decision === "settled" && !result.reorgDetected) {
+          const shortLink = buildTransactionShortLink(event.transactionHash);
+          const outboxEvent: OutboxEventInput = {
+            type: "payout.settled",
+            idempotencyKey: payoutSettledIdempotencyKey(
+              event.transactionHash,
+              event.recordHash,
+            ),
+            payload: {
+              transactionHash: event.transactionHash,
+              recordHash: event.recordHash,
+              chwId: event.chwId,
+              amountUsdc: event.amountUsdc,
+              period: event.period,
+              shortLink,
+              fxSnapshotRef: event.fxSnapshotRef ?? null,
+            },
+          };
+
+          await this.store.enqueueOutboxEvent(outboxEvent);
+        }
 
         // Track max ledger for checkpoint (Horizon may not provide ledger_number)
         if (event.ledger) {

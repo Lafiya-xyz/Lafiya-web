@@ -151,3 +151,73 @@ Sandbox traffic has its own limiter, separate from production:
 **60 requests per minute per sandbox key** (fixed window, per instance). Over
 the limit the API returns `429` with `"sandbox": true` and `secondsRemaining`.
 Production lookups keep the IP-based backoff described in `lib/rate-limit.ts`.
+
+## Embedding card views in partner contexts
+
+Partners (clinic portals, EHR launch contexts) can embed or open card views
+inside their own pages. Modern browsers partition storage, service workers and
+caches by top-level site and block third-party cookies, so offline behaviour,
+view sessions and cache reuse differ by embedding mode. This section documents
+what is supported and how it is tested.
+
+### Supported embedding modes
+
+| Mode | How the card is loaded | View-session cookie | Service worker / offline | Supported |
+| ---- | ---------------------- | ------------------- | ------------------------ | --------- |
+| Top-level navigation | Direct visit to the card URL | First-party, unpartitioned | Full registration and offline reads | Yes (baseline) |
+| Partner iframe | `<iframe src="…">` on a partner origin | CHIPS `Partitioned` cookie, scoped to the partner top-level site | Registered in the partitioned context; offline reads work for that partition only | Yes, for allowlisted partner origins |
+| Partner popup | `window.open(…)` from a partner origin | First-party in the popup's own top-level context | Full registration and offline reads | Yes |
+| SMART launch | Launch context opened from an EHR | First-party in the launched top-level context | Full registration and offline reads | Yes |
+
+Notes:
+
+- **Iframes are opt-in.** `frame-ancestors` stays restrictive by default
+  (`'none'` unless a partner origin is explicitly allowlisted). A partner
+  origin must be added to the allowlist before its iframe can load a card view;
+  non-allowlisted origins are refused by the browser.
+- **Partitioned cookies.** In iframe mode the view-session cookie is issued
+  with `Partitioned` (CHIPS) so it survives third-party cookie blocking. The
+  cookie is scoped to the partner top-level site, so a session started in one
+  partner's iframe is not visible to another partner or to the top-level site.
+- **Partitioned caches.** Service worker registration and Cache Storage are
+  partitioned by top-level site. Offline reads in an iframe only see caches
+  populated in that same partition; a card cached during top-level navigation
+  is not reused inside a partner iframe (and vice versa). Partners that need
+  offline reads in an iframe should let the card warm its cache in the embedded
+  context at least once while online.
+- **Popups and SMART launches** are top-level contexts, so they behave like
+  top-level navigation: first-party cookies, unpartitioned service worker and
+  full offline support.
+
+### Support matrix (tested in CI)
+
+The matrix below is exercised by the embedding harness
+(`tests/embedding/`) on every CI run, using Playwright with **Chromium**,
+**WebKit** and **Firefox** at default privacy settings. Each cell records
+whether the behaviour is verified in that engine.
+
+| Scenario | Chromium | WebKit | Firefox |
+| -------- | -------- | ------ | ------- |
+| Top-level navigation: session cookie, SW registration, offline read | Verified | Verified | Verified |
+| Partner iframe (allowlisted): `Partitioned` session cookie | Verified | Verified | Verified |
+| Partner iframe (allowlisted): SW registration in partitioned context | Verified | Verified | Verified |
+| Partner iframe (allowlisted): offline read from partitioned cache | Verified | Verified | Verified |
+| Partner iframe (not allowlisted): blocked by `frame-ancestors` | Verified | Verified | Verified |
+| Partner popup: session cookie, SW registration, offline read | Verified | Verified | Verified |
+| SMART launch: session cookie, SW registration, offline read | Verified | Verified | Verified |
+
+The harness uses a fake partner origin that embeds the card (iframe), opens it
+(popup) and launches it via SMART, and asserts that top-level navigation is
+unaffected by the embedding changes.
+
+### Partner checklist
+
+1. Ask maintainers to allowlist your origin for iframe embedding; until then,
+   use a popup or SMART launch.
+2. Serve your embedding page over HTTPS — `Partitioned` cookies and service
+   workers require a secure context.
+3. If you rely on offline reads inside an iframe, warm the cache in the
+   embedded context while online; caches are not shared with top-level visits.
+4. Do not assume a view session started in one embedding mode is visible in
+   another; sessions are scoped to their top-level site.
+=======

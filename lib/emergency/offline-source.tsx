@@ -3,7 +3,29 @@ import type { EmergencyCardRow } from "@/lib/supabase/types";
 type OfflineEnvelopeSourceProps = {
   card: EmergencyCardRow;
   authorizationKind: "legacy" | "capability";
+  /**
+   * Server time (ms since epoch) captured when this envelope was signed.
+   * Used as the signed time anchor for offline freshness decisions.
+   */
+  signedAt?: number | string | null;
+  /**
+   * True when the device clock cannot be trusted (e.g. it moved backwards
+   * relative to the last seen max time). In that state the card is still
+   * shown, but freshness is never reported as "fresh".
+   */
+  timeUnknown?: boolean;
 };
+
+/**
+ * Reviewed copy for the "freshness unknown" state. Shown prominently when the
+ * device clock cannot be trusted, so the user knows the card may be stale
+ * without implying it is fresh.
+ */
+export const FRESHNESS_UNKNOWN_COPY = {
+  label: "Freshness unknown",
+  detail:
+    "This device's clock could not be trusted, so we can't confirm how recent this cached card is. It may be out of date. Reconnect to refresh.",
+} as const;
 
 export type EmergencyCardSourceResult<T> = {
   source: "live" | "cache";
@@ -54,14 +76,26 @@ export async function resolveEmergencyCardSource<T>(
 export function OfflineEnvelopeSource({
   card,
   authorizationKind,
+  signedAt = null,
+  timeUnknown = false,
 }: OfflineEnvelopeSourceProps) {
+  const freshness = timeUnknown
+    ? {
+        state: "unknown" as const,
+        label: FRESHNESS_UNKNOWN_COPY.label,
+        detail: FRESHNESS_UNKNOWN_COPY.detail,
+      }
+    : null;
+
   const source = JSON.stringify({
     version: 1,
     authorizationKind,
+    signedAt,
     offlineAllowed: card.offline_cache_allowed,
     authorizationExpiresAt: card.authorization_expires_at,
     recordUpdatedAt: card.record_updated_at,
     trust: { state: card.trust_state, updatedAt: card.trust_updated_at },
+    freshness,
     projection: {
       name: card.name,
       age: card.age,
@@ -76,12 +110,36 @@ export function OfflineEnvelopeSource({
   }).replace(/</g, "\\u003c");
 
   return (
-    <script
-      id="lafiya-offline-envelope-source"
-      type="application/json"
-      // JSON is generated server-side from a constrained projection. Escaping
-      // `<` above prevents a user string from breaking out of this inert tag.
-      dangerouslySetInnerHTML={{ __html: source }}
-    />
+    <>
+      <script
+        id="lafiya-offline-envelope-source"
+        type="application/json"
+        // JSON is generated server-side from a constrained projection. Escaping
+        // `<` above prevents a user string from breaking out of this inert tag.
+        dangerouslySetInnerHTML={{ __html: source }}
+      />
+      {timeUnknown ? (
+        <div
+          id="lafiya-freshness-unknown"
+          role="status"
+          aria-live="polite"
+          data-freshness-state="unknown"
+          style={{
+            margin: "0.75rem 0",
+            padding: "0.75rem 1rem",
+            border: "2px solid #b45309",
+            borderRadius: "0.5rem",
+            background: "#fffbeb",
+            color: "#78350f",
+            fontWeight: 600,
+          }}
+        >
+          <strong>{FRESHNESS_UNKNOWN_COPY.label}</strong>
+          <p style={{ margin: "0.25rem 0 0", fontWeight: 400 }}>
+            {FRESHNESS_UNKNOWN_COPY.detail}
+          </p>
+        </div>
+      ) : null}
+    </>
   );
 }

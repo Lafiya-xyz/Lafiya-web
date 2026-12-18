@@ -15,6 +15,141 @@ import { getAvatarSignedUrl } from "@/lib/storage/avatar";
 import { EmergencyCardContent } from "./card-content";
 
 /**
+ * ROUTE: /card/[id]/payout/[txHash]
+ *
+ * Public, PII-free payout verification page. This is the destination of the
+ * short link embedded in localized SMS payout receipts (issue #1064).
+ *
+ * It renders only the on-chain transaction hash, the settled USDC amount, the
+ * naira equivalent with its FX timestamp, and the payout period. It must never
+ * render the CHW's name, phone number, or any other identifying field.
+ */
+export const payoutVerificationMetadata: Metadata = {
+  title: "Payout verification · Lafiya",
+  robots: { index: false, follow: false },
+};
+
+const STELLAR_TX_HASH_PATTERN = /^[0-9a-f]{64}$/i;
+
+export interface PayoutVerificationRecord {
+  tx_hash: string;
+  amount_usdc: string;
+  amount_ngn: string;
+  fx_rate_timestamp: string;
+  period_start: string;
+  period_end: string;
+}
+
+/**
+ * Whitelist the fields rendered on the public verification page. Anything else
+ * returned by the data source (e.g. CHW name, phone number) is dropped here so
+ * it can never leak into the rendered markup.
+ */
+export function toPublicPayoutVerification(
+  record: PayoutVerificationRecord,
+): PayoutVerificationRecord {
+  return {
+    tx_hash: record.tx_hash,
+    amount_usdc: record.amount_usdc,
+    amount_ngn: record.amount_ngn,
+    fx_rate_timestamp: record.fx_rate_timestamp,
+    period_start: record.period_start,
+    period_end: record.period_end,
+  };
+}
+
+export function PayoutVerificationView({
+  record,
+}: {
+  record: PayoutVerificationRecord;
+}) {
+  const safe = toPublicPayoutVerification(record);
+  return (
+    <main className="mx-auto max-w-xl px-4 py-8 sm:px-6">
+      <h1 className="text-lg font-semibold text-zinc-950 dark:text-zinc-50">
+        Payout verification
+      </h1>
+      <dl className="mt-6 space-y-4 text-sm">
+        <div>
+          <dt className="font-medium text-zinc-600 dark:text-zinc-400">
+            Transaction
+          </dt>
+          <dd className="break-all font-mono text-zinc-950 dark:text-zinc-50">
+            {safe.tx_hash}
+          </dd>
+        </div>
+        <div>
+          <dt className="font-medium text-zinc-600 dark:text-zinc-400">
+            Amount (USDC)
+          </dt>
+          <dd className="text-zinc-950 dark:text-zinc-50">
+            {safe.amount_usdc} USDC
+          </dd>
+        </div>
+        <div>
+          <dt className="font-medium text-zinc-600 dark:text-zinc-400">
+            Naira equivalent
+          </dt>
+          <dd className="text-zinc-950 dark:text-zinc-50">
+            ₦{safe.amount_ngn}
+            <span className="ml-2 text-xs text-zinc-500">
+              (FX rate as of {safe.fx_rate_timestamp})
+            </span>
+          </dd>
+        </div>
+        <div>
+          <dt className="font-medium text-zinc-600 dark:text-zinc-400">
+            Period
+          </dt>
+          <dd className="text-zinc-950 dark:text-zinc-50">
+            {safe.period_start} – {safe.period_end}
+          </dd>
+        </div>
+      </dl>
+    </main>
+  );
+}
+
+export async function loadPayoutVerification(
+  txHash: string,
+): Promise<PayoutVerificationRecord | null> {
+  if (!STELLAR_TX_HASH_PATTERN.test(txHash)) {
+    return null;
+  }
+  const supabase = await createClient();
+  const { data, error } = await supabase
+    .from("payout_settlements")
+    .select(
+      "tx_hash, amount_usdc, amount_ngn, fx_rate_timestamp, period_start, period_end",
+    )
+    .eq("tx_hash", txHash)
+    .maybeSingle();
+  if (error) {
+    logError("Failed to load payout verification", new Error("PAYOUT_LOOKUP_FAILED"), {
+      route: "/card/[id]/payout/[txHash]",
+    });
+    throw new Error("UNAVAILABLE");
+  }
+  return data ? toPublicPayoutVerification(data as PayoutVerificationRecord) : null;
+}
+
+export default async function PayoutVerificationPage({
+  params,
+}: {
+  params: Promise<{ id: string; txHash: string }>;
+}) {
+  const { id, txHash } = await params;
+  if (!UUID_PATTERN.test(id) || !STELLAR_TX_HASH_PATTERN.test(txHash)) {
+    notFound();
+  }
+  const record = await loadPayoutVerification(txHash);
+  if (!record) {
+    notFound();
+  }
+  return <PayoutVerificationView record={record} />;
+}
+
+/**
  * ROUTE: /card/[id]
  *
  * OVERVIEW:

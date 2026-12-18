@@ -62,3 +62,52 @@ export function smsSegments(text: string): SmsSegmentInfo {
 export function fitsSegmentBudget(text: string, budget: number): boolean {
   return smsSegments(text).segments <= budget;
 }
+
+/** Maximum number of SMS segments allowed for payout receipt templates. */
+export const PAYOUT_RECEIPT_SEGMENT_BUDGET = 2;
+
+export interface SegmentBudgetViolation {
+  locale: string;
+  encoding: SmsEncoding;
+  length: number;
+  segments: number;
+  budget: number;
+}
+
+/**
+ * Validate that every localized template fits within the payout receipt
+ * segment budget. Returns the list of violations (empty when all pass).
+ */
+export function validatePayoutReceiptBudget(
+  templates: Record<string, string>,
+  budget: number = PAYOUT_RECEIPT_SEGMENT_BUDGET,
+): SegmentBudgetViolation[] {
+  const violations: SegmentBudgetViolation[] = [];
+  for (const [locale, body] of Object.entries(templates)) {
+    const info = smsSegments(body);
+    if (info.segments > budget) {
+      violations.push({
+        locale,
+        encoding: info.encoding,
+        length: info.length,
+        segments: info.segments,
+        budget,
+      });
+    }
+  }
+  return violations;
+}
+
+/**
+ * Report per-locale segment counts for payout receipt templates, for use in
+ * tests and CI checks.
+ */
+export function payoutReceiptSegmentReport(
+  templates: Record<string, string>,
+): Record<string, SmsSegmentInfo> {
+  const report: Record<string, SmsSegmentInfo> = {};
+  for (const [locale, body] of Object.entries(templates)) {
+    report[locale] = smsSegments(body);
+  }
+  return report;
+}

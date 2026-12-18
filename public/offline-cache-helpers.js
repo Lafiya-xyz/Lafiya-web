@@ -321,7 +321,195 @@ export const FRESHNESS_STATE = Object.freeze({
   FRESH: "fresh",
   STALE: "stale",
   EXPIRED: "expired",
+  UNKNOWN: "unknown",
 });
+
+// ---------------------------------------------------------------------------
+// Clock-skew-tolerant time anchors (issue #1070).
+//
+// Offline freshness must not depend on the device wall clock: cheap phones
+// have wrong clocks and an attacker can set the clock back to keep a revoked
+// or expired card alive. Instead we anchor on the *signed server time*
+// (`signedAt`) captured when the card was cached, and measure elapsed time
+// with the monotonic clock (`performance.timeOrigin + performance.now()`),
+// which cannot be moved backwards by the user.
+//
+// Across sessions we persist the greatest time we have ever observed
+// (server time or device time). If the device clock is ever seen to move
+// backwards relative to that high-water mark, we treat time as UNKNOWN and
+// never claim a card is "fresh".
+// ---------------------------------------------------------------------------
+
+export const TIME_ANCHOR_STORAGE_KEY = "lafiya-offline-time-anchor-v1";
+
+/** Read the monotonic clock in ms (epoch-aligned, but never moves backwards). */
+export function readMonotonicNow(perf = globalThis.performance) {
+  if (
+    perf &&
+    typeof perf.now === "function" &&
+    typeof perf.timeOrigin === "number" &&
+    Number.isFinite(perf.timeOrigin)
+  ) {
+    const now = perf.timeOrigin + perf.now();
+    if (Number.isFinite(now)) return now;
+  }
+  return null;
+}
+
+/**
+ * Capture the anchors recorded at caching time: the signed server time, the
+ * monotonic clock reading, and the device wall clock. Any of the latter two
+ * may be null when unavailable.
+ */
+export function captureTimeAnchor(signedAt, { perf, wallNow } = {}) {
+  const monotonic = readMonotonicNow(perf);
+  const wall =
+    typeof wallNow === "number" && Number.isFinite(wallNow)
+      ? wallNow
+      : Date.now();
+  return {
+    signedAt: typeof signedAt === "string" ? signedAt : null,
+    monotonic,
+    wall,
+  };
+}
+
+/**
+ * Persist the greatest time ever observed (server or device) so a later
+ * session can detect a clock that has been moved backwards. Returns the
+ * updated high-water mark. Storage failures are swallowed: losing the mark
+ * only degrades to "time unknown", never to a false "fresh".
+ */
+export function recordObservedTime(
+  { signedAt, wallNow } = {},
+  storage = safeLocalStorage(),
+) {
+  const candidates = [];
+  if (typeof signedAt === "string") {
+    const parsed = new Date(signedAt).getTime();
+    if (Number.isFinite(parsed)) candidates.push(parsed);
+  }
+  if (typeof wallNow === "number" && Number.isFinite(wallNow)) {
+    candidates.push(wallNow);
+  }
+  const observed = candidates.length ? Math.max(...candidates) : null;
+  const previous = readObservedTime(storage);
+  const next =
+    observed === null
+      ? previous
+      : previous === null
+        ? observed
+        : Math.max(previous, observed);
+  if (next !== null && storage) {
+    try {
+      storage.setItem(TIME_ANCHOR_STORAGE_KEY, String(next));
+    } catch {
+      // ignore quota / privacy-mode failures
+    }
+  }
+  return next;
+}
+
+/** Read the persisted high-water mark (epoch ms), or null if never recorded. */
+export function readObservedTime(storage = safeLocalStorage()) {
+  if (!storage) return null;
+  try {
+    const raw = storage.getItem(TIME_ANCHOR_STORAGE_KEY);
+    if (raw === null) return null;
+    const value = Number(raw);
+    return Number.isFinite(value) ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function safeLocalStorage() {
+  try {
+    return globalThis.localStorage ?? null;
+  } catch {
+    return null;
+  }
+}
+
+/**
+ * Detect a device clock that has moved backwards relative to the persisted
+ * high-water mark. A regression means we can no longer trust any wall-clock
+ * based reasoning, so callers must treat time as UNKNOWN.
+ */
+export function hasClockRegressed(
+  wallNow = Date.now(),
+  storage = safeLocalStorage(),
+) {
+  const observed = readObservedTime(storage);
+  if (observed === null) return false;
+  return wallNow < observed;
+}
+
+/**
+ * Compute the elapsed time since caching using the monotonic clock when
+ * available, falling back to the wall clock only when the monotonic reading
+ * is missing. Returns null when elapsed time cannot be determined.
+ */
+export function computeElapsedMs(anchor, { perf, wallNow } = {}) {
+  if (!anchor || typeof anchor !== "object") return null;
+  const monotonicNow = readMonotonicNow(perf);
+  if (
+    typeof anchor.monotonic === "number" &&
+    Number.isFinite(anchor.monotonic) &&
+    monotonicNow !== null
+  ) {
+    const elapsed = monotonicNow - anchor.monotonic;
+    return elapsed >= 0 ? elapsed : null;
+  }
+  const wall =
+    typeof wallNow === "number" && Number.isFinite(wallNow)
+      ? wallNow
+      : Date.now();
+  if (typeof anchor.wall === "number" && Number.isFinite(anchor.wall)) {
+    const elapsed = wall - anchor.wall;
+    return elapsed >= 0 ? elapsed : null;
+  }
+  return null;
+}
+
+/**
+ * Classify freshness from a signed server-time anchor plus monotonic elapsed
+ * time. Never trusts the device clock for the age itself. Returns UNKNOWN
+ * when the anchor is missing/unparseable, elapsed time cannot be computed,
+ * or the device clock has regressed.
+ */
+export function classifyAnchoredFreshness(
+  anchor,
+  { perf, wallNow, storage } = {},
+) {
+  const wall =
+    typeof wallNow === "number" && Number.isFinite(wallNow)
+      ? wallNow
+      : Date.now();
+  if (hasClockRegressed(wall, storage ?? safeLocalStorage())) {
+    return { state: FRESHNESS_STATE.UNKNOWN, ageMs: null, signedAt: null };
+  }
+  if (!anchor || typeof anchor !== "object" || typeof anchor.signedAt !== "string") {
+    return { state: FRESHNESS_STATE.UNKNOWN, ageMs: null, signedAt: null };
+  }
+  const signedAtMs = new Date(anchor.signedAt).getTime();
+  if (!Number.isFinite(signedAtMs)) {
+    return { state: FRESHNESS_STATE.UNKNOWN, ageMs: null, signedAt: null };
+  }
+  const elapsed = computeElapsedMs(anchor, { perf, wallNow: wall });
+  if (elapsed === null) {
+    return { state: FRESHNESS_STATE.UNKNOWN, ageMs: null, signedAt: anchor.signedAt };
+  }
+  let state;
+  if (elapsed <= OFFLINE_FRESHNESS_POLICY.FRESH_WINDOW_MS) {
+    state = FRESHNESS_STATE.FRESH;
+  } else if (elapsed <= OFFLINE_FRESHNESS_POLICY.HARD_EXPIRY_MS) {
+    state = FRESHNESS_STATE.STALE;
+  } else {
+    state = FRESHNESS_STATE.EXPIRED;
+  }
+  return { state, ageMs: elapsed, signedAt: anchor.signedAt };
+}
 
 /**
  * Classify a cached snapshot's age into a freshness state. Pure and
@@ -361,6 +549,19 @@ export function classifyCachedFreshness(cachedAtIso, nowMs = Date.now()) {
  *   freshness state; defaults to FRESH. Only FRESH and STALE render a banner.
  */
 export function buildFreshnessBannerHtml(isoString, state = FRESHNESS_STATE.FRESH) {
+  if (state === FRESHNESS_STATE.UNKNOWN) {
+    return (
+      `<div role="alert" aria-live="assertive" class="${OFFLINE_BANNER_CLASS}" ` +
+      `style="position:sticky;top:0;z-index:50;margin:0;padding:0.75rem 1rem;` +
+      `background:#6b7280;color:#f9fafb;font:600 0.875rem/1.4 system-ui,-apple-system,` +
+      `Segoe UI,Roboto,sans-serif;text-align:center;border-bottom:1px solid #374151;">` +
+      `Freshness unknown — this device's clock could not be trusted, so we ` +
+      `can't tell how old this cached card is. Treat allergy, medication, and ` +
+      `condition details as possibly out of date and verify with the patient ` +
+      `or facility.` +
+      `</div>`
+    );
+  }
   if (state === FRESHNESS_STATE.STALE) {
     const when = formatCachedAt(isoString);
     return (
@@ -453,11 +654,22 @@ export const OFFLINE_FALLBACK_HTML = `<!doctype html>
  * `now` is injectable so tests exercise every freshness branch
  * deterministically against the same cache helpers sw.js runs.
  */
-export function buildOfflineNavigationResponse({ cachedHtml, cachedAt, now = Date.now() }) {
+export function buildOfflineNavigationResponse({
+  cachedHtml,
+  cachedAt,
+  now = Date.now(),
+  anchor = null,
+  perf,
+  storage,
+}) {
   if (typeof cachedHtml !== "string" || cachedHtml.length === 0) {
     return { html: OFFLINE_FALLBACK_HTML, fromCache: false, freshness: null };
   }
-  const { state } = classifyCachedFreshness(cachedAt, now);
+  // Prefer the signed server-time anchor + monotonic elapsed time when one is
+  // available; fall back to the legacy wall-clock classification otherwise.
+  const { state } = anchor
+    ? classifyAnchoredFreshness(anchor, { perf, wallNow: now, storage })
+    : classifyCachedFreshness(cachedAt, now);
   if (state === FRESHNESS_STATE.EXPIRED) {
     return { html: OFFLINE_EXPIRED_HTML, fromCache: false, freshness: state };
   }
@@ -537,7 +749,7 @@ function validProjection(projection) {
 }
 
 /** Extract and integrity-protect the server-rendered source; null denies cache admission. */
-export async function createOfflineEnvelope(html, cachedAt) {
+export async function createOfflineEnvelope(html, cachedAt, options = {}) {
   const source = extractSourceHtml(html);
   if (
     !source ||
@@ -546,6 +758,7 @@ export async function createOfflineEnvelope(html, cachedAt) {
     !validProjection(source.projection) ||
     typeof source.authorizationExpiresAt !== "string" ||
     typeof source.recordUpdatedAt !== "string" ||
+    typeof source.signedAt !== "string" ||
     !source.trust ||
     typeof source.trust !== "object" ||
     typeof source.trust.state !== "string" ||
@@ -554,25 +767,28 @@ export async function createOfflineEnvelope(html, cachedAt) {
   ) {
     return null;
   }
+  const anchor = captureTimeAnchor(source.signedAt, options);
   const payload = {
     version: OFFLINE_ENVELOPE_VERSION,
     authorizationKind:
       source.authorizationKind === "capability" ? "capability" : "legacy",
     authorizationExpiresAt: source.authorizationExpiresAt,
     recordUpdatedAt: source.recordUpdatedAt,
+    signedAt: source.signedAt,
     trust: {
       state: source.trust.state,
       updatedAt: source.trust.updatedAt ?? null,
     },
     projection: source.projection,
     cachedAt,
+    timeAnchor: anchor,
   };
   const integrity = await sha256(canonicalEnvelopePayload(payload));
   if (!integrity) return null;
   return { ...payload, integrity };
 }
 
-export async function validateOfflineEnvelope(envelope, nowIso) {
+export async function validateOfflineEnvelope(envelope, nowIso, options = {}) {
   if (
     !envelope ||
     typeof envelope !== "object" ||
@@ -598,7 +814,25 @@ export async function validateOfflineEnvelope(envelope, nowIso) {
   ) {
     return { valid: false, reason: "corrupted" };
   }
-  if (now - cachedAt > OFFLINE_MAX_AGE_MS || now >= authorizationExpiry) {
+  // Age is measured from the signed server-time anchor plus monotonic elapsed
+  // time when available, so moving the device clock back cannot extend
+  // validity. Without a usable anchor we fall back to the legacy wall-clock
+  // comparison (which is conservative: a future cachedAt is rejected).
+  const anchor =
+    envelope.timeAnchor && typeof envelope.timeAnchor === "object"
+      ? envelope.timeAnchor
+      : null;
+  let ageMs;
+  if (anchor && typeof anchor.signedAt === "string") {
+    const elapsed = computeElapsedMs(anchor, {
+      perf: options.perf,
+      wallNow: now,
+    });
+    ageMs = elapsed === null ? Infinity : elapsed;
+  } else {
+    ageMs = now - cachedAt;
+  }
+  if (ageMs > OFFLINE_MAX_AGE_MS || now >= authorizationExpiry) {
     return { valid: false, reason: "expired" };
   }
   return { valid: true, reason: null };
@@ -630,7 +864,7 @@ function displayTime(value) {
 }
 
 /** Deliberately simple, self-contained, unhydrated offline presentation. */
-export function renderOfflineEnvelope(envelope, reason = null) {
+export function renderOfflineEnvelope(envelope, reason = null, options = {}) {
   if (!envelope) {
     const expired = reason === "expired";
     return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lafiya — offline</title><body style="font:16px/1.5 system-ui;margin:0;background:#0b1020;color:#f8fafc"><main style="max-width:42rem;margin:auto;padding:2rem 1.25rem"><h1>${expired ? "Cached card needs reconnection" : "No safe cached card available"}</h1><p>${expired ? "This cached emergency card is older than Lafiya’s safety window or its authorization has expired. Reconnect to check current access and record information." : "This card has not been safely cached on this device, or its saved data was corrupted. Reconnect to retrieve it."}</p></main></body></html>`;
@@ -645,7 +879,21 @@ export function renderOfflineEnvelope(envelope, reason = null) {
               `<li><strong>${escapeHtml(contact.name ?? "Emergency contact")}</strong> — ${escapeHtml(contact.relationship ?? "")}: ${escapeHtml(contact.phone ?? "Unavailable")}</li>`,
           )
           .join("") || "None recorded";
-  return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lafiya — cached emergency card</title><body style="font:16px/1.5 system-ui;margin:0;background:#fff;color:#18181b"><aside role="alert" style="padding:1rem;background:#fef3c7;color:#78350f;border-bottom:1px solid #d97706"><strong>Cached emergency information.</strong> Cached on ${escapeHtml(displayTime(envelope.cachedAt))}. Current authorization and revocation cannot be checked offline. Record updated: ${escapeHtml(displayTime(envelope.recordUpdatedAt))}. Verification evidence last observed: ${escapeHtml(displayTime(envelope.trust.updatedAt))}.</aside><main style="max-width:42rem;margin:auto;padding:1.5rem"><h1>${escapeHtml(p.name ?? "Name withheld")}</h1>${p.age === null ? "" : `<p>${escapeHtml(p.age)} years old</p>`}<h2>Critical emergency information</h2><dl><dt>Blood group</dt><dd>${escapeHtml(p.bloodGroup ?? "Withheld")}</dd><dt>Genotype</dt><dd>${escapeHtml(p.genotype ?? "Withheld")}</dd></dl><h2>Allergies</h2><p>${displayList(p.allergies)}</p><h2>Current medications</h2><p>${displayList(p.medications)}</p><h2>Chronic conditions / implants</h2><p>${displayList(p.chronicConditions)}</p><h2>Emergency contacts</h2><ul>${contacts}</ul>${p.language ? `<h2>Language spoken</h2><p>${escapeHtml(p.language)}</p>` : ""}<p style="font-size:.875rem;color:#52525b">Not a medical device. Not a substitute for professional medical judgment.</p></main></body></html>`;
+  const anchor =
+    envelope.timeAnchor && typeof envelope.timeAnchor === "object"
+      ? envelope.timeAnchor
+      : null;
+  const freshness = anchor
+    ? classifyAnchoredFreshness(anchor, options)
+    : { state: FRESHNESS_STATE.UNKNOWN };
+  const unknown = freshness.state === FRESHNESS_STATE.UNKNOWN;
+  const bannerStyle = unknown
+    ? "padding:1rem;background:#6b7280;color:#f9fafb;border-bottom:1px solid #374151"
+    : "padding:1rem;background:#fef3c7;color:#78350f;border-bottom:1px solid #d97706";
+  const bannerCopy = unknown
+    ? `<strong>Freshness unknown.</strong> This device's clock could not be trusted, so we can't tell how old this cached card is. Treat allergy, medication, and condition details as possibly out of date and verify with the patient or facility.`
+    : `<strong>Cached emergency information.</strong> Cached on ${escapeHtml(displayTime(envelope.cachedAt))}. Current authorization and revocation cannot be checked offline. Record updated: ${escapeHtml(displayTime(envelope.recordUpdatedAt))}. Verification evidence last observed: ${escapeHtml(displayTime(envelope.trust.updatedAt))}.`;
+  return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lafiya — cached emergency card</title><body style="font:16px/1.5 system-ui;margin:0;background:#fff;color:#18181b"><aside role="alert" style="${bannerStyle}">${bannerCopy}</aside><main style="max-width:42rem;margin:auto;padding:1.5rem"><h1>${escapeHtml(p.name ?? "Name withheld")}</h1>${p.age === null ? "" : `<p>${escapeHtml(p.age)} years old</p>`}<h2>Critical emergency information</h2><dl><dt>Blood group</dt><dd>${escapeHtml(p.bloodGroup ?? "Withheld")}</dd><dt>Genotype</dt><dd>${escapeHtml(p.genotype ?? "Withheld")}</dd></dl><h2>Allergies</h2><p>${displayList(p.allergies)}</p><h2>Current medications</h2><p>${displayList(p.medications)}</p><h2>Chronic conditions / implants</h2><p>${displayList(p.chronicConditions)}</p><h2>Emergency contacts</h2><ul>${contacts}</ul>${p.language ? `<h2>Language spoken</h2><p>${escapeHtml(p.language)}</p>` : ""}<p style="font-size:.875rem;color:#52525b">Not a medical device. Not a substitute for professional medical judgment.</p></main></body></html>`;
 }
 
 // ---------------------------------------------------------------------------
