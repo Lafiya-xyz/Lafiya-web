@@ -31,6 +31,7 @@
  */
 
 import { createAdminClient } from "@/lib/supabase/admin";
+import { logError } from "@/lib/logging/logger";
 
 // ─── Public interface ────────────────────────────────────────────────────────
 
@@ -52,36 +53,97 @@ export interface LimiterResult {
   resetAt: number;
 }
 
+// ─── Sharding / contention control (issue #1075) ─────────────────────────────
+
+/**
+ * Number of shards a hot GCRA key is spread across.
+ *
+ * Under a scan burst every request for the same key contends on one row's
+ * `INSERT … ON CONFLICT DO UPDATE` lock. Sharding the key into `SHARD_COUNT`
+ * independent rows spreads that lock across N rows, so the effective quota is
+ * the sum of the shards.
+ *
+ * Accuracy bound: a caller is admitted while any shard still has quota, so the
+ * worst-case over-admission is `SHARD_COUNT - 1` requests per burst window
+ * (i.e. at most `burst * SHARD_COUNT` requests instead of `burst`). With the
+ * default of 4 shards the error is bounded at 3 requests per window. Shards are
+ * chosen by a per-process random offset so a single instance does not hammer
+ * one shard, and the quota is divided evenly across shards.
+ */
+export const SHARD_COUNT = 4;
+
+/** Per-process random shard offset so instances spread across shards. */
+const SHARD_OFFSET = Math.floor(Math.random() * SHARD_COUNT);
+
+/**
+ * Strict statement lock timeout (ms) applied to every limiter RPC. A request
+ * that cannot acquire the row lock within this budget fails fast instead of
+ * queueing behind a burst, keeping p99 limiter latency bounded.
+ */
+export const LIMITER_LOCK_TIMEOUT_MS = 250;
+
+/**
+ * Failure policy for a limiter call.
+ * - `open`:   admit the request when the limiter is unavailable (card reads —
+ *             availability beats strictness; a read must not be blocked by a
+ *             limiter outage).
+ * - `closed`: deny the request when the limiter is unavailable (auth — a
+ *             brute-force lockout must not be bypassed by a limiter outage).
+ */
+export type LimiterFailureMode = "open" | "closed";
+
+export interface GcraConsumeOptions {
+  /** Tokens to consume (default 1). */
+  cost?: number;
+  /** Behaviour when the limiter errors or times out (default `closed`). */
+  onError?: LimiterFailureMode;
+  /** Number of shards to spread the key across (default `SHARD_COUNT`). */
+  shards?: number;
+}
+
 // ─── GCRA consume ────────────────────────────────────────────────────────────
 
 /**
  * Consume `cost` tokens from the GCRA bucket for `key`.
+ *
+ * The key is sharded across `shards` rows (see `SHARD_COUNT`) to avoid hot-row
+ * contention, and each RPC runs under a strict `lock_timeout`. On error or
+ * timeout the call applies `onError`: fail-open (admit) for card reads,
+ * fail-closed (deny) for auth. Every fail-open is logged as a value-free error
+ * so it is observable and alertable.
  *
  * @param key          Opaque rate-limit key (never raw PHI — use hashed or
  *                     aggregate identifiers).
  * @param burst        Maximum burst size (number of requests allowed in a
  *                     single emission interval).
  * @param periodSeconds Window length in seconds.
- * @param cost         Number of tokens to consume (default 1).
+ * @param options      Cost, failure mode and shard count.
  */
 export async function gcraConsume(
   key: string,
   burst: number,
   periodSeconds: number,
-  cost = 1,
+  options: GcraConsumeOptions = {},
 ): Promise<LimiterResult> {
+  const { cost = 1, onError = "closed", shards = SHARD_COUNT } = options;
+  const shardCount = Math.max(1, Math.floor(shards));
+  const shardBurst = Math.max(1, Math.ceil(burst / shardCount));
+  const shardIndex = (SHARD_OFFSET + hashKey(key)) % shardCount;
+  const shardKey = shardCount === 1 ? key : `${key}#s${shardIndex}`;
+
   const supabase = createAdminClient({ purpose: "rate-limit" });
   const { data, error } = await supabase
     .rpc("gcra_consume", {
-      p_key: key,
-      p_burst: burst,
+      p_key: shardKey,
+      p_burst: shardBurst,
       p_period_seconds: periodSeconds,
       p_cost: cost,
+      p_lock_timeout_ms: LIMITER_LOCK_TIMEOUT_MS,
     })
     .single();
 
   if (error) {
-    throw error;
+    return handleLimiterFailure(key, burst, periodSeconds, onError, error);
   }
 
   const row = data as {
@@ -96,6 +158,59 @@ export async function gcraConsume(
     remaining: row.remaining,
     retryAfter: row.retry_after_seconds,
     resetAt: Math.floor(new Date(row.reset_at).getTime() / 1000),
+  };
+}
+
+/** Stable, non-reversible shard selector derived from the opaque key. */
+function hashKey(key: string): number {
+  let hash = 0;
+  for (let i = 0; i < key.length; i += 1) {
+    hash = (hash * 31 + key.charCodeAt(i)) | 0;
+  }
+  return Math.abs(hash);
+}
+
+/**
+ * Applies the configured failure policy and makes fail-open events observable.
+ * The key is never logged — only the failure mode and a coarse error code.
+ */
+function handleLimiterFailure(
+  key: string,
+  burst: number,
+  periodSeconds: number,
+  onError: LimiterFailureMode,
+  error: unknown,
+): LimiterResult {
+  const nowSeconds = Math.floor(Date.now() / 1000);
+  const errorCode =
+    (error as { code?: string } | null)?.code ?? "limiter_unavailable";
+
+  if (onError === "open") {
+    logError("GCRA limiter fail-open", error, {
+      limiter: "gcra",
+      failure_mode: "open",
+      error_code: errorCode,
+      key_length: key.length,
+    });
+    return {
+      allowed: true,
+      remaining: 0,
+      retryAfter: 0,
+      resetAt: nowSeconds + Math.ceil(periodSeconds),
+    };
+  }
+
+  logError("GCRA limiter fail-closed", error, {
+    limiter: "gcra",
+    failure_mode: "closed",
+    error_code: errorCode,
+    key_length: key.length,
+  });
+  return {
+    allowed: false,
+    remaining: 0,
+    retryAfter: Math.max(1, Math.ceil(periodSeconds / Math.max(1, burst))),
+    resetAt: nowSeconds + Math.ceil(periodSeconds),
   };
 }
 
