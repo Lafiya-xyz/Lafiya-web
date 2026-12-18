@@ -17,6 +17,13 @@
  */
 
 import { db } from '@/lib/db';
+import { runAttestationDriftAudit } from '@/lib/phi/attestation-drift-audit';
+import type {
+  AttestationDriftAuditOptions,
+  AttestationDriftAuditReport,
+  AttestationDriftRepairResult,
+  AttestationDriftRepairSelection,
+} from '@/lib/phi/attestation-drift-audit';
 
 /* -------------------------------------------------------------------------- */
 /* Shared types                                                               */
@@ -321,4 +328,40 @@ export async function getChwVerificationView(
     issuedAt: pass.issuedAt,
     expiresAt: pass.expiresAt,
   };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Attestation drift audit (#1061)                                            */
+/* -------------------------------------------------------------------------- */
+
+export type {
+  AttestationDriftAuditOptions,
+  AttestationDriftAuditReport,
+  AttestationDriftRepairResult,
+  AttestationDriftRepairSelection,
+};
+
+/**
+ * Nightly attestation drift audit entry point.
+ *
+ * Recomputes canonical record hashes from the PHI source of truth and compares
+ * them with the stored hash, the indexed attestation hash and (for a sample) a
+ * direct on-chain read. Returns a PHI-free report containing only record IDs
+ * and discrepancy categories.
+ */
+export async function runPhiAttestationDriftAudit(
+  options: AttestationDriftAuditOptions = {},
+): Promise<AttestationDriftAuditReport> {
+  return runAttestationDriftAudit(options);
+}
+
+/**
+ * Repair command for the safe drift categories (re-index, recompute).
+ * On-chain mismatches are never repaired automatically.
+ */
+export async function repairPhiAttestationDrift(
+  selection: AttestationDriftRepairSelection,
+): Promise<AttestationDriftRepairResult> {
+  const { repairAttestationDrift } = await import('@/lib/phi/attestation-drift-audit');
+  return repairAttestationDrift(selection);
 }
