@@ -19,6 +19,28 @@ import {
   buildConflictObservation,
 } from "./ledger-awareness";
 
+export interface AccrualEntry {
+  id: string;
+  chwAddress: string;
+  amountStroops: bigint;
+  earnedAt: Date;
+  settledByPayoutId: string | null;
+  settledAt: Date | null;
+}
+
+export interface PayoutAccrualLink {
+  payoutId: string;
+  accrualEntryId: string;
+  amountStroops: bigint;
+}
+
+export interface PayoutThresholdConfig {
+  rateCardVersion: string;
+  minPayoutStroops: bigint;
+  maxAccrualAgeSeconds: number;
+  anchorMinimumOverrides: Record<string, bigint>;
+}
+
 function assertNoError(
   error: { message: string } | null,
   operation: string,
@@ -344,5 +366,114 @@ export class SupabasePayoutIndexerStore implements PayoutIndexerStore {
       p_resolution_notes: resolutionNotes,
     });
     assertNoError(error, "reconcile conflicting record");
+  }
+
+  async getUnsettledAccruals(chwAddress: string): Promise<AccrualEntry[]> {
+    const { data, error } = await this.client
+      .from("chw_accrual_entries")
+      .select("id, chw_address, amount_stroops, earned_at, settled_by_payout_id, settled_at")
+      .eq("chw_address", chwAddress)
+      .is("settled_by_payout_id", null)
+      .order("earned_at", { ascending: true });
+    assertNoError(error, `read accruals for ${chwAddress}`);
+
+    if (!data) return [];
+
+    return data.map((row: any) => ({
+      id: row.id,
+      chwAddress: row.chw_address,
+      amountStroops: BigInt(row.amount_stroops),
+      earnedAt: new Date(row.earned_at),
+      settledByPayoutId: row.settled_by_payout_id ?? null,
+      settledAt: row.settled_at ? new Date(row.settled_at) : null,
+    }));
+  }
+
+  async recordAccrualEntry(
+    chwAddress: string,
+    amountStroops: bigint,
+    earnedAt: Date,
+    sourceRecordHash?: string,
+  ): Promise<AccrualEntry> {
+    const { data, error } = await this.client
+      .from("chw_accrual_entries")
+      .insert({
+        chw_address: chwAddress,
+        amount_stroops: amountStroops.toString(),
+        earned_at: earnedAt.toISOString(),
+        source_record_hash: sourceRecordHash ?? null,
+      })
+      .select("id, chw_address, amount_stroops, earned_at, settled_by_payout_id, settled_at")
+      .single();
+    assertNoError(error, `record accrual for ${chwAddress}`);
+    if (!data) throw new Error("record accrual returned no row");
+
+    const row: any = data;
+    return {
+      id: row.id,
+      chwAddress: row.chw_address,
+      amountStroops: BigInt(row.amount_stroops),
+      earnedAt: new Date(row.earned_at),
+      settledByPayoutId: row.settled_by_payout_id ?? null,
+      settledAt: row.settled_at ? new Date(row.settled_at) : null,
+    };
+  }
+
+  async recordPayoutAccrualLinks(
+    payoutId: string,
+    links: PayoutAccrualLink[],
+  ): Promise<void> {
+    if (links.length === 0) return;
+
+    const settledAt = new Date().toISOString();
+    const { error: linkError } = await this.client
+      .from("payout_accrual_links")
+      .insert(
+        links.map((link) => ({
+          payout_id: payoutId,
+          accrual_entry_id: link.accrualEntryId,
+          amount_stroops: link.amountStroops.toString(),
+        })),
+      );
+    assertNoError(linkError, `record payout accrual links for ${payoutId}`);
+
+    const { error: settleError } = await this.client
+      .from("chw_accrual_entries")
+      .update({ settled_by_payout_id: payoutId, settled_at: settledAt })
+      .in(
+        "id",
+        links.map((link) => link.accrualEntryId),
+      )
+      .is("settled_by_payout_id", null);
+    assertNoError(settleError, `mark accruals settled for ${payoutId}`);
+  }
+
+  async getPayoutThresholdConfig(): Promise<PayoutThresholdConfig> {
+    const { data, error } = await this.client
+      .from("rate_cards")
+      .select("version, min_payout_stroops, max_accrual_age_seconds, anchor_minimum_overrides")
+      .eq("is_active", true)
+      .order("effective_from", { ascending: false })
+      .limit(1)
+      .maybeSingle();
+    assertNoError(error, "read active rate card threshold config");
+
+    if (!data) {
+      throw new Error("no active rate card found for payout threshold config");
+    }
+
+    const row: any = data;
+    const overrides: Record<string, bigint> = {};
+    const rawOverrides = row.anchor_minimum_overrides ?? {};
+    for (const [anchorId, value] of Object.entries(rawOverrides)) {
+      overrides[anchorId] = BigInt(value as string | number);
+    }
+
+    return {
+      rateCardVersion: row.version,
+      minPayoutStroops: BigInt(row.min_payout_stroops),
+      maxAccrualAgeSeconds: Number(row.max_accrual_age_seconds),
+      anchorMinimumOverrides: overrides,
+    };
   }
 }

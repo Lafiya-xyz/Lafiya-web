@@ -2,7 +2,6 @@ import { NextResponse } from "next/server";
 import { z } from "zod";
 
 import { logError } from "@/lib/logging/logger";
-import { buildCardPdf, buildLargePrintCardPdf } from "@/lib/pdf/accessible-card";
 import { createClient } from "@/lib/supabase/server";
 
 /**
@@ -79,6 +78,11 @@ export async function POST(request: Request) {
 
   try {
     const { card, cardUrl, cardPin } = parsed.data;
+    // Issue #1072: load the PDF builder lazily so the PDF dependency is only
+    // pulled in when this route is actually invoked.
+    const { buildCardPdf, buildLargePrintCardPdf } = await import(
+      "@/lib/pdf/accessible-card"
+    );
     if (format === "large-print") {
       const pdf = buildLargePrintCardPdf(card);
       return new NextResponse(new Uint8Array(pdf), {
