@@ -9,6 +9,8 @@ import {
 } from "@stellar/stellar-sdk";
 
 import type {
+  AnchorTransactionRecord,
+  AnchorTransactionSource,
   AttestationEvent,
   AttestationSource,
   EventPage,
@@ -45,6 +47,26 @@ export interface TrustlineCheck {
   authorized: boolean;
   limit: string | null;
   balance: string | null;
+}
+
+export interface AnchorTransactionRecord {
+  anchorTransactionId: string;
+  stellarTransactionHash: string | null;
+  status: "pending" | "completed" | "refunded" | "expired" | "error";
+  rawStatus: string;
+  amountIn: string | null;
+  amountOut: string | null;
+  amountFee: string | null;
+  assetCode: string | null;
+  updatedAt: string | null;
+}
+
+export interface AnchorTransactionSource {
+  ingest(): Promise<AnchorTransactionRecord[]>;
+  read(
+    cursor: string | null,
+    startCursor?: string,
+  ): Promise<EventPage<AnchorTransactionRecord>>;
 }
 
 interface CachedTrustlineCheck {
@@ -335,5 +357,164 @@ export class HorizonPayoutSource implements PayoutSource {
       events,
       cursor: page.records.at(-1)?.paging_token ?? cursor ?? startCursor,
     };
+  }
+}
+
+const ANCHOR_STATUS_MAP: Record<string, AnchorTransactionRecord["status"]> = {
+  pending_user_transfer_start: "pending",
+  pending_user_transfer_complete: "pending",
+  pending_external: "pending",
+  pending_anchor: "pending",
+  pending_stellar: "pending",
+  pending_trust: "pending",
+  pending_user: "pending",
+  incomplete: "pending",
+  completed: "completed",
+  refunded: "refunded",
+  expired: "expired",
+  error: "error",
+  no_market: "error",
+  too_small: "error",
+  too_large: "error",
+  pending_customer_info_update: "pending",
+};
+
+export interface AnchorStatementRow {
+  anchorTransactionId: string;
+  stellarTransactionHash: string | null;
+  status: string;
+  amountIn: string | null;
+  amountOut: string | null;
+  amountFee: string | null;
+  assetCode: string | null;
+  updatedAt: string | null;
+}
+
+/**
+ * Normalized anchor transaction/statement store. Rows are keyed on the anchor
+ * transaction ID and the Stellar transaction hash so reconciliation can join
+ * the anchor leg against the internal ledger and on-chain settlement.
+ */
+export interface AnchorTransactionStore {
+  upsert(record: AnchorTransactionRecord): Promise<void>;
+  list(): Promise<AnchorTransactionRecord[]>;
+}
+
+export class InMemoryAnchorTransactionStore implements AnchorTransactionStore {
+  private readonly byAnchorId = new Map<string, AnchorTransactionRecord>();
+  private readonly byStellarHash = new Map<string, string>();
+
+  async upsert(record: AnchorTransactionRecord): Promise<void> {
+    const existing = this.byAnchorId.get(record.anchorTransactionId);
+    const merged: AnchorTransactionRecord = {
+      ...existing,
+      ...record,
+      stellarTransactionHash:
+        record.stellarTransactionHash ?? existing?.stellarTransactionHash ?? null,
+    };
+    this.byAnchorId.set(merged.anchorTransactionId, merged);
+    if (merged.stellarTransactionHash) {
+      this.byStellarHash.set(merged.stellarTransactionHash, merged.anchorTransactionId);
+    }
+  }
+
+  async list(): Promise<AnchorTransactionRecord[]> {
+    return [...this.byAnchorId.values()];
+  }
+
+  findByStellarHash(hash: string): AnchorTransactionRecord | undefined {
+    const anchorId = this.byStellarHash.get(hash);
+    return anchorId ? this.byAnchorId.get(anchorId) : undefined;
+  }
+}
+
+function normalizeAnchorStatus(raw: string | undefined | null): AnchorTransactionRecord["status"] {
+  if (!raw) return "pending";
+  return ANCHOR_STATUS_MAP[raw] ?? "pending";
+}
+
+function parseStatementRow(row: AnchorStatementRow): AnchorTransactionRecord {
+  return {
+    anchorTransactionId: row.anchorTransactionId,
+    stellarTransactionHash: row.stellarTransactionHash,
+    status: normalizeAnchorStatus(row.status),
+    rawStatus: row.status,
+    amountIn: row.amountIn,
+    amountOut: row.amountOut,
+    amountFee: row.amountFee,
+    assetCode: row.assetCode,
+    updatedAt: row.updatedAt,
+  };
+}
+
+/**
+ * Ingests SEP-24/31 `GET /transactions` status and settlement statements into
+ * the normalized anchor transaction table. The anchor leg is keyed on the
+ * anchor transaction ID and the Stellar transaction hash.
+ */
+export class SepAnchorTransactionSource implements AnchorTransactionSource {
+  constructor(
+    private readonly anchorBaseUrl: string,
+    private readonly store: AnchorTransactionStore,
+    private readonly fetchImpl: typeof fetch = fetch,
+  ) {}
+
+  private async fetchTransactionsPage(
+    cursor: string | null,
+  ): Promise<{ transactions: AnchorStatementRow[]; cursor: string | null }> {
+    const url = new URL("/transactions", this.anchorBaseUrl);
+    url.searchParams.set("limit", "100");
+    if (cursor) url.searchParams.set("cursor", cursor);
+    const response = await this.fetchImpl(url.toString(), {
+      headers: { Accept: "application/json" },
+    });
+    if (!response.ok) {
+      throw new Error(
+        `Anchor transactions request failed: ${response.status} ${response.statusText}`,
+      );
+    }
+    const body = (await response.json()) as {
+      transactions?: AnchorStatementRow[];
+    };
+    const transactions = body.transactions ?? [];
+    return {
+      transactions,
+      cursor: transactions.at(-1)?.anchorTransactionId ?? cursor,
+    };
+  }
+
+  async ingest(): Promise<AnchorTransactionRecord[]> {
+    const ingested: AnchorTransactionRecord[] = [];
+    let cursor: string | null = null;
+    // Bounded pagination to avoid unbounded loops against a misbehaving anchor.
+    for (let page = 0; page < 100; page += 1) {
+      const { transactions, cursor: nextCursor } =
+        await this.fetchTransactionsPage(cursor);
+      for (const row of transactions) {
+        const record = parseStatementRow(row);
+        await this.store.upsert(record);
+        ingested.push(record);
+      }
+      if (!nextCursor || nextCursor === cursor || transactions.length === 0) {
+        break;
+      }
+      cursor = nextCursor;
+    }
+    return ingested;
+  }
+
+  async read(
+    cursor: string | null,
+    _startCursor = "0",
+  ): Promise<EventPage<AnchorTransactionRecord>> {
+    const { transactions, cursor: nextCursor } =
+      await this.fetchTransactionsPage(cursor);
+    const events: AnchorTransactionRecord[] = [];
+    for (const row of transactions) {
+      const record = parseStatementRow(row);
+      await this.store.upsert(record);
+      events.push(record);
+    }
+    return { events, cursor: nextCursor ?? cursor ?? "0" };
   }
 }

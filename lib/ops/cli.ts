@@ -24,6 +24,11 @@ import {
   resolveSeverity,
   type TimelineEntry,
 } from "./incident";
+import {
+  runAttestationDriftAudit,
+  type DriftAuditReport,
+  type DriftCategory,
+} from "../phi/attestation-drift-audit";
 
 export interface Operator {
   id: string;
@@ -48,6 +53,11 @@ export interface OpsDb {
     environment: string,
   ): Promise<TimelineEntry[]>;
   savePostmortem(id: string, markdown: string): Promise<void>;
+  /** Attestation drift audit (issue #1061). */
+  runDriftAudit(options: {
+    repair: boolean;
+    sampleSize?: number;
+  }): Promise<DriftAuditReport>;
 }
 
 /** GitHub issue creation for incident declarations (issue #944). */
@@ -118,7 +128,60 @@ export const COMMANDS: Record<string, CommandDef> = {
       `Would record canary decision ${a.decision} for release ${a.release} from ${a.analysis}`,
     run: (db, a) => db.recordCanaryDecision(parseCanaryDecision(a)),
   },
+  "attestation:drift-audit": {
+    summary:
+      "Run the nightly attestation drift audit (issue #1061). Dry run by default; with --execute, repairs safe categories (re-index missing entries, recompute stale stored hashes). On-chain mismatches are reported only and never auto-repaired.",
+    args: {
+      sample: "Number of records to verify with a direct on-chain read (default 100)",
+    },
+    plan: (a) =>
+      `Would run the attestation drift audit (on-chain sample=${a.sample ?? "100"}) and repair safe categories (re-index missing entries, recompute stale stored hashes); on-chain mismatches are reported only`,
+    run: async (db, a) => {
+      const sampleSize = a.sample ? Number(a.sample) : undefined;
+      const report = await db.runDriftAudit({
+        repair: true,
+        sampleSize,
+      });
+      console.log(renderDriftAuditReport(report));
+    },
+  },
 };
+
+/** Categories the repair command is allowed to fix automatically. */
+export const SAFE_REPAIR_CATEGORIES: DriftCategory[] = [
+  "stale_stored_hash",
+  "missing_index_entry",
+];
+
+/**
+ * Renders the PHI-free drift audit report: record IDs and categories only.
+ * Never includes names, phone numbers, or any other record content.
+ */
+export function renderDriftAuditReport(report: DriftAuditReport): string {
+  const lines = [
+    `# Attestation drift audit (${report.generatedAt})`,
+    "",
+    `Records scanned: ${report.scanned}`,
+    `On-chain sample: ${report.onChainSample}`,
+    `Unexpected discrepancies: ${report.unexpectedCount}`,
+    "",
+    "| Category | Count |",
+    "|---|---|",
+  ];
+  for (const [category, count] of Object.entries(report.counts)) {
+    lines.push(`| ${category} | ${count} |`);
+  }
+  lines.push("", "## Discrepancies", "");
+  if (report.discrepancies.length === 0) {
+    lines.push("None.");
+  } else {
+    lines.push("| Record ID | Category | Repaired |", "|---|---|---|");
+    for (const d of report.discrepancies) {
+      lines.push(`| ${d.recordId} | ${d.category} | ${d.repaired ? "yes" : "no"} |`);
+    }
+  }
+  return lines.join("\n");
+}
 
 export interface GameDayScenario {
   id: string;
@@ -407,6 +470,14 @@ export async function runCommand(
     deps.log("--decision must be promote or rollback");
     return 2;
   }
+  if (
+    command === "attestation:drift-audit" &&
+    flags.sample !== undefined &&
+    !/^\d+$/.test(flags.sample)
+  ) {
+    deps.log("--sample must be a non-negative integer");
+    return 2;
+  }
 
   const args = Object.fromEntries(
     Object.keys(def.args).map((k) => [k, flags[k]]),
@@ -423,7 +494,19 @@ export async function runCommand(
     if (scenario) deps.log(renderScenarioPlan(scenario));
     return 0;
   }
-  if (flags.execute !== "true") {    deps.log(
+  if (flags.execute !== "true") {
+    if (command === "attestation:drift-audit") {
+      const report = await deps.db.runDriftAudit({
+        repair: false,
+        sampleSize: args.sample ? Number(args.sample) : undefined,
+      });
+      deps.log(renderDriftAuditReport(report));
+      deps.log(
+        `[dry-run] ${plan} (env=${flags.env}). Re-run with --execute to apply.`,
+      );
+      return 0;
+    }
+    deps.log(
       `[dry-run] ${plan} (env=${flags.env}). Re-run with --execute to apply.`,
     );
     return 0;
@@ -526,6 +609,11 @@ export function supabaseDeps(): RunDeps {
             environment: e.environment,
           }),
         ),
+      runDriftAudit: (options) =>
+        runAttestationDriftAudit({
+          repair: options.repair,
+          sampleSize: options.sampleSize,
+        }),
     },
   };
 }
@@ -560,6 +648,7 @@ function dryRunDeps(): RunDeps {
       setFlag: refuse,
       recordCanaryDecision: refuse,
       audit: refuse,
+      runDriftAudit: refuse,
     },
   };
 }
