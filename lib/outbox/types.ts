@@ -246,6 +246,51 @@ registerEventCatalogEntry({
   },
 });
 
+/**
+ * partner_api_key:key_revoked
+ *
+ * Written by `revoke_partner_api_key_leaked` when a secret scanner reports a
+ * partner key. Carries only the key id, partner id and visible prefix; the
+ * secret itself is never stored or emitted.
+ */
+const partnerKeyRevokedV1Schema = z.object({
+  schema_version: z.literal(1),
+  key_id: z.string().uuid(),
+  partner_id: z.string().min(1),
+  key_prefix: z.string().min(1),
+  reason: z.literal("leaked_report"),
+});
+
+registerOutboxSchema({
+  key: "partner_api_key:key_revoked",
+  currentVersion: 1,
+  versions: [{ version: 1, schema: partnerKeyRevokedV1Schema }],
+});
+
+registerEventCatalogEntry({
+  key: "partner_api_key:key_revoked",
+  channel: "partner_api_key/key_revoked",
+  summary:
+    "Emitted when a partner API key is revoked after a secret-scanning leak report; carries identifiers only.",
+  producer: {
+    id: "partner-secret-scanning",
+    description: "Secret-scanning partner endpoint (revocation RPC).",
+  },
+  consumers: [
+    {
+      id: "outbox-dispatcher",
+      description: "Delivers the notice to the partner console.",
+    },
+  ],
+  classification: {
+    schema_version: "public",
+    key_id: "internal",
+    partner_id: "internal",
+    key_prefix: "internal",
+    reason: "public",
+  },
+});
+
 // ─── Upcast helpers ──────────────────────────────────────────────────────────
 
 export type UpcastResult =
