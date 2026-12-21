@@ -34,6 +34,9 @@ export async function POST(request: Request) {
       return NextResponse.json({ skipped: "lease_held" }, { status: 409 });
     }
     logError("retention_purge_failed", error);
-    return NextResponse.json({ error: "Retention purge failed" }, { status: 500 });
+    return NextResponse.json(
+      { error: "Retention purge failed" },
+      { status: 500 },
+    );
   }
 }

@@ -83,4 +83,5 @@ $$;
 comment on function public.retention_purge_batch(text, text, text, timestamptz, integer) is
   'Batched retention purge for one table (Issue #1045). Called only by the retention-purge job with service-role credentials; the caller must pass only tables named by purge_job rules in compliance/retention.yaml.';
 
-revoke all on function public.retention_purge_batch(text, text, text, timestamptz, integer) from public;
+revoke all on function public.retention_purge_batch(text, text, text, timestamptz, integer) from public, anon, authenticated;
+grant execute on function public.retention_purge_batch(text, text, text, timestamptz, integer) to service_role;

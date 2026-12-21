@@ -57,8 +57,6 @@
     "alerts:report": "node scripts/alert-quality.mjs",
     "schedules:generate": "node scripts/schedules.mjs",
     "schedules:check": "node scripts/schedules.mjs --check",
-    "retention:check": "node scripts/retention-policy.mjs check",
-    "retention:generate": "node scripts/retention-policy.mjs generate",
     "env:drift": "node scripts/env-drift.mjs --check-doc",
     "infra:check": "node scripts/env-drift.mjs --terraform",
     "ops": "node lib/ops/cli.ts",

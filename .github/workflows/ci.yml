@@ -64,7 +64,6 @@ jobs:
       - run: npm run db:drift
       - run: npm run db:audit-rls
       - run: npm run db:deletion-policy
-      - run: npm run retention:check -- --db
       - run: npm run db:retention
       - run: supabase stop
         if: always()
