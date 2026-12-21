@@ -63,6 +63,11 @@ export interface ExportBundle {
   }>;
 }
 
+/**
+ * Issue #1043: special-category fields (medications, chronic conditions) are
+ * not part of the PDF projection. Adding them needs an explicit opt-in plus
+ * PHI and clinical reviewer sign-off.
+ */
 export interface PdfData {
   subjectId: string;
   title: string;
@@ -71,8 +76,6 @@ export interface PdfData {
   dateOfBirth: string | null;
   bloodType: string | null;
   allergies: string[];
-  conditions: string[];
-  medications: string[];
   immunizations: Array<{ name: string; administeredAt: string | null }>;
 }
 
@@ -263,8 +266,6 @@ export async function getPdfData(
     dateOfBirth: row.dateOfBirth,
     bloodType: row.bloodType,
     allergies: toStringArray(row.allergies),
-    conditions: toStringArray(row.conditions),
-    medications: toStringArray(row.medications),
     immunizations: toImmunizations(row.immunizations),
   };
 }

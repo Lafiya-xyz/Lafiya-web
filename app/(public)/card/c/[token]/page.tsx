@@ -124,7 +124,7 @@ export default async function CapabilityCardPage({
     notFound();
   }
 
-  const { capability_id: _capabilityId, ...card } = resolution;
+  const { capability_id: capabilityId, ...card } = resolution;
 
   // Issue #950: end-to-end freshness — record edit → responder-visible render.
   observeRecordFreshness("card_render", card.record_updated_at);
