@@ -63,6 +63,7 @@ jobs:
       - run: supabase db reset
       - run: npm run db:drift
       - run: npm run db:audit-rls
+      - run: npm run db:privileges
       - run: npm run db:deletion-policy
       - run: npm run db:retention
       - run: supabase stop
