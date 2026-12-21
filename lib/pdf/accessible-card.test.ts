@@ -7,6 +7,7 @@ import {
   CARD_PDF_MAX_BYTES,
   CARD_PDF_TITLE,
   cardBlocks,
+  largePrintBlocks,
   type PrintableCard,
 } from "./accessible-card";
 import { checkPdfUa, readingOrder } from "./pdfua-check";
@@ -49,6 +50,12 @@ describe("accessible card PDF", () => {
     const order = readingOrder(pdf);
     expect(order[0]).toBe("H1");
     expect(order).toContain("Figure");
+  });
+
+  it("shows the same section headings in the same order in both renditions", () => {
+    const headings = (blocks: ReturnType<typeof cardBlocks>) =>
+      blocks.filter((b) => b.tag === "H2").map((b) => ("text" in b ? b.text : ""));
+    expect(headings(largePrintBlocks(card))).toEqual(headings(cardBlocks(card, url)));
   });
 
   it("keeps the patient name out of document metadata", () => {
