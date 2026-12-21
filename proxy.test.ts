@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 // docs/card-caching-strategy.md is the source of truth for what the live
 // /card/* response headers must be: "Live: /card/* uses dynamic,
@@ -56,5 +56,50 @@ describe("proxy headers for /card/[id]", () => {
     expect(response.headers.get("Cache-Control")).not.toBe(
       "private, no-store, max-age=0",
     );
+  });
+});
+
+describe("proxy Host allowlist in production (#1027)", () => {
+  afterEach(() => {
+    vi.unstubAllEnvs();
+  });
+
+  it("rejects a Host outside PUBLIC_ORIGINS with 421 in production", async () => {
+    vi.stubEnv("LAFIYA_DEPLOYMENT_ENV", "production");
+    vi.stubEnv("PUBLIC_ORIGINS", "https://lafiya.xyz");
+
+    const request = new NextRequest("https://evil.example/card/abc", {
+      headers: { host: "evil.example" },
+    });
+
+    const response = await proxy(request);
+
+    expect(response.status).toBe(421);
+  });
+
+  it("serves a Host inside PUBLIC_ORIGINS in production", async () => {
+    vi.stubEnv("LAFIYA_DEPLOYMENT_ENV", "production");
+    vi.stubEnv("PUBLIC_ORIGINS", "https://lafiya.xyz");
+
+    const request = new NextRequest("https://lafiya.xyz/", {
+      headers: { host: "lafiya.xyz" },
+    });
+
+    const response = await proxy(request);
+
+    expect(response.status).not.toBe(421);
+  });
+
+  it("does not enforce the allowlist outside production", async () => {
+    vi.stubEnv("LAFIYA_DEPLOYMENT_ENV", "preview");
+    vi.stubEnv("PUBLIC_ORIGINS", "https://lafiya.xyz");
+
+    const request = new NextRequest("http://localhost:3000/", {
+      headers: { host: "localhost:3000" },
+    });
+
+    const response = await proxy(request);
+
+    expect(response.status).not.toBe(421);
   });
 });

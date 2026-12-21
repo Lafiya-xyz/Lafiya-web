@@ -5,6 +5,13 @@ import { BlockList, isIP } from "node:net";
 
 import { z } from "zod";
 
+import {
+  effectivePublicOrigins,
+  isProductionDeployment,
+  PublicOriginsError,
+  resolvePublicOrigins,
+} from "@/lib/url/public-origins";
+
 const MAINNET_NETWORK_PASSPHRASE =
   "Public Global Stellar Network ; September 2015";
 
@@ -335,6 +342,10 @@ const rawServerEnvSchema = z.object({
   // Issue #969: which country pack this deployment loads by default. An
   // organization-level override takes precedence (see resolveCountryPack).
   LAFIYA_COUNTRY_PACK: optionalString,
+  // Issue #1027: comma-separated canonical origins (e.g.
+  // "https://lafiya.xyz,https://www.lafiya.xyz"). Absolute URLs in cards,
+  // QR codes, passes and emails are only ever built from this list.
+  PUBLIC_ORIGINS: optionalString,
 });
 
 export type DeploymentEnvironment = z.infer<typeof deploymentSchema>;
@@ -431,6 +442,11 @@ export type RuntimeConfig = {
    * sender IDs, clinical defaults, ID types and currency from here.
    */
   countryPack: CountryPack;
+  /**
+   * Issue #1027: canonical origins for absolute URLs, primary first. Public
+   * values; outside production falls back to the local-dev origins.
+   */
+  publicOrigins: string[];
   database: {
     /** Transaction-mode pooler URL for runtime/serverless access. */
     poolerUrl?: string;
@@ -605,6 +621,7 @@ export function getRuntimeConfig(
     TRUSTED_PROXY_HOPS: env.TRUSTED_PROXY_HOPS,
     CLIENT_IP_HEADER: env.CLIENT_IP_HEADER,
     LAFIYA_COUNTRY_PACK: env.LAFIYA_COUNTRY_PACK,
+    PUBLIC_ORIGINS: env.PUBLIC_ORIGINS,
   });
   if (!parsed.success) {
     const missingOrInvalid = [
@@ -647,6 +664,25 @@ export function getRuntimeConfig(
         config.VAPID_PRIVATE_KEY ||
         config.VAPID_SUBJECT,
     );
+
+  // Issue #1027: production must pin its canonical origins; a missing
+  // allowlist would leave absolute URLs derived from request headers.
+  let configuredOrigins: string[];
+  try {
+    configuredOrigins = resolvePublicOrigins(env);
+  } catch (error) {
+    throw new RuntimeConfigError(
+      "PUBLIC_ORIGINS_INVALID",
+      error instanceof PublicOriginsError ? error.message : undefined,
+    );
+  }
+  if (isProductionDeployment(env)) {
+    requireConfigured(configuredOrigins.length > 0, "PUBLIC_ORIGINS_REQUIRED");
+    requireConfigured(
+      configuredOrigins.every((origin) => origin.startsWith("https://")),
+      "PUBLIC_ORIGINS_INSECURE_SCHEME",
+    );
+  }
 
   if (isProduction) {
     requireConfigured(attestationMode === "live", "PRODUCTION_MOCK_FORBIDDEN");
@@ -796,6 +832,9 @@ export function getRuntimeConfig(
   sorobanCompat: { network: config.SOROBAN_COMPAT_NETWORK },
     sentry: { enabled: config.SENTRY_ENABLED },
     countryPack,
+    publicOrigins: configuredOrigins.length > 0
+      ? configuredOrigins
+      : effectivePublicOrigins(env),
     database: {
       poolerUrl: config.DATABASE_URL,
       directUrl: config.DIRECT_URL,

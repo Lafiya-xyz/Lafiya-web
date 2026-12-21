@@ -12,6 +12,10 @@ import {
 } from "@/lib/sessions/throttle";
 import { coarseUserAgent } from "@/lib/sessions/user-agent";
 import type { Database } from "@/lib/supabase/types";
+import {
+  effectivePublicOrigins,
+  isProductionDeployment,
+} from "@/lib/url/public-origins";
 
 const PROTECTED_PREFIXES = ["/profile"];
 const AUTH_ONLY_PATHS = ["/signin", "/signup"];
@@ -29,6 +33,19 @@ function getAdminRoles(user: { app_metadata?: Record<string, unknown> } | null) 
 }
 
 export async function proxy(request: NextRequest) {
+  // Issue #1027: in production, a Host outside the canonical origin allowlist
+  // is misdirected. Rejecting it here stops Host-header poisoning before any
+  // absolute URL (card link, QR, pass, email) could be built from it.
+  if (isProductionDeployment(process.env)) {
+    const allowedHosts = new Set(
+      effectivePublicOrigins(process.env).map((origin) => new URL(origin).host),
+    );
+    const host = request.headers.get("host")?.toLowerCase();
+    if (!host || !allowedHosts.has(host)) {
+      return new NextResponse(null, { status: 421 });
+    }
+  }
+
   // Issue #520: this is a high-frequency, unauthenticated, browser-fired
   // endpoint -- it must never wait on (or be redirected by) the session
   // check below, so it is excluded from the whole auth pipeline, not just

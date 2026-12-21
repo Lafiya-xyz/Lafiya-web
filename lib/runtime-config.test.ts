@@ -46,9 +46,60 @@ function productionEnv(overrides: EnvOverrides = {}): NodeJS.ProcessEnv {
     CHW_PROTOCOL_INTENT_SIGNING_KEY: "managed-signing-key-reference",
     SENTRY_ENABLED: "true",
     SENTRY_DSN: "https://public@example.ingest.sentry.io/1",
+    PUBLIC_ORIGINS: "https://lafiya.xyz",
     ...overrides,
   });
 }
+
+describe("canonical public origins (#1027)", () => {
+  it("requires PUBLIC_ORIGINS in production", () => {
+    expect(() =>
+      getRuntimeConfig(productionEnv({ PUBLIC_ORIGINS: undefined })),
+    ).toThrow("PUBLIC_ORIGINS_REQUIRED");
+    expect(() =>
+      getRuntimeConfig(productionEnv({ PUBLIC_ORIGINS: "  " })),
+    ).toThrow("PUBLIC_ORIGINS_REQUIRED");
+  });
+
+  it("requires https origins in production", () => {
+    expect(() =>
+      getRuntimeConfig(
+        productionEnv({ PUBLIC_ORIGINS: "http://lafiya.xyz" }),
+      ),
+    ).toThrow("PUBLIC_ORIGINS_INSECURE_SCHEME");
+  });
+
+  it("rejects malformed entries without echoing their value", () => {
+    let message = "";
+    try {
+      getRuntimeConfig(
+        productionEnv({ PUBLIC_ORIGINS: "https://lafiya.xyz/card" }),
+      );
+    } catch (error) {
+      message = (error as Error).message;
+    }
+    expect(message).toContain("PUBLIC_ORIGINS_INVALID");
+    expect(message).not.toContain("lafiya.xyz/card");
+  });
+
+  it("exposes the primary origin first and no secrets", () => {
+    const config = getRuntimeConfig(
+      productionEnv({ PUBLIC_ORIGINS: "https://lafiya.xyz,https://www.lafiya.xyz" }),
+    );
+    expect(config.publicOrigins).toEqual([
+      "https://lafiya.xyz",
+      "https://www.lafiya.xyz",
+    ]);
+  });
+
+  it("falls back to local-dev origins outside production", () => {
+    const config = getRuntimeConfig(baseEnv({ PUBLIC_ORIGINS: undefined }));
+    expect(config.publicOrigins).toEqual([
+      "http://localhost:3000",
+      "http://127.0.0.1:3000",
+    ]);
+  });
+});
 
 describe("country packs (#969)", () => {
   it("defaults to the Nigeria pack when no country is configured", () => {
@@ -527,5 +578,37 @@ describe("verifyRpcHostResolution (#525)", () => {
     await expect(verifyRpcHostResolution(productionEnv(), lookup)).rejects.toThrow(
       "RPC_URL_UNRESOLVABLE",
     );
+  });
+});
+
+describe("canonical origins (#1027)", () => {
+  it("fails startup in production when PUBLIC_ORIGINS is missing", () => {
+    expect(() => getRuntimeConfig(productionEnv())).toThrow(
+      "PUBLIC_ORIGINS_REQUIRED",
+    );
+  });
+
+  it("fails startup when PUBLIC_ORIGINS uses a non-https scheme in production", () => {
+    expect(() =>
+      getRuntimeConfig(productionEnv({ PUBLIC_ORIGINS: "http://lafiya.xyz" })),
+    ).toThrow("PUBLIC_ORIGINS_INSECURE_SCHEME");
+  });
+
+  it("fails startup on a malformed PUBLIC_ORIGINS entry", () => {
+    expect(() =>
+      getRuntimeConfig(baseEnv({ PUBLIC_ORIGINS: "https://lafiya.xyz/path" })),
+    ).toThrow("PUBLIC_ORIGINS_INVALID");
+  });
+
+  it("exposes the primary origin first in production", () => {
+    const config = getRuntimeConfig(
+      productionEnv({
+        PUBLIC_ORIGINS: "https://lafiya.xyz,https://www.lafiya.xyz",
+      }),
+    );
+    expect(config.publicOrigins).toEqual([
+      "https://lafiya.xyz",
+      "https://www.lafiya.xyz",
+    ]);
   });
 });

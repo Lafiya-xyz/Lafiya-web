@@ -1,27 +1,17 @@
 /**
- * Unit tests for lib/url/getBaseUrl.ts
+ * Unit tests for lib/url/getBaseUrl.ts (issue #1027)
  *
- * getBaseUrl() uses Next.js `headers()` to read x-forwarded-host, host, and
- * x-forwarded-proto from the incoming request. We mock that import so tests
- * run without a real HTTP context.
+ * getBaseUrl() must only ever return an origin from the configured
+ * PUBLIC_ORIGINS allowlist. Request headers may select between allowed
+ * origins but can never introduce a new one.
  *
- * Scenarios covered:
- *   1. Local development   — host = localhost:3000, no forwarded headers → http
- *   2. 127.0.0.1 loopback  — host = 127.0.0.1:3000                       → http
- *   3. Vercel preview      — x-forwarded-host + x-forwarded-proto          → https
- *   4. Production          — x-forwarded-host = example.com                → https (inferred)
- *   5. Explicit https proto — x-forwarded-proto overrides loopback heuristic
- *   6. No trailing slash   — returned URL must not end with "/"
+ * We mock next/headers so tests run without a real HTTP context.
  */
 
-import { describe, it, expect, vi, beforeEach } from "vitest";
+import { afterEach, beforeEach, describe, it, expect, vi } from "vitest";
 
-// ---------------------------------------------------------------------------
-// Mock next/headers before importing the module under test so that
-// `import { headers } from "next/headers"` inside getBaseUrl.ts is
-// intercepted from the start.
-// ---------------------------------------------------------------------------
 const mockHeadersGet = vi.fn<[string], string | null>();
+const mockLogWarn = vi.fn();
 
 vi.mock("next/headers", () => ({
   headers: () => ({
@@ -29,122 +19,165 @@ vi.mock("next/headers", () => ({
   }),
 }));
 
-// Import after the mock is registered.
+vi.mock("@/lib/logging/logger", () => ({
+  logWarn: (...args: unknown[]) => mockLogWarn(...args),
+}));
+
+// Import after the mocks are registered.
 import { getBaseUrl } from "./getBaseUrl";
 
-// ---------------------------------------------------------------------------
-// Helper — sets up mockHeadersGet to return the given map for known header
-// names and null for anything else.
-// ---------------------------------------------------------------------------
 function mockHeaders(values: Record<string, string | null>) {
   mockHeadersGet.mockImplementation((name: string) => values[name] ?? null);
 }
 
-// ---------------------------------------------------------------------------
-// Tests
-// ---------------------------------------------------------------------------
-describe("getBaseUrl", () => {
+const PRODUCTION_ORIGINS = "https://lafiya.xyz,https://www.lafiya.xyz";
+
+describe("getBaseUrl (PUBLIC_ORIGINS allowlist)", () => {
   beforeEach(() => {
     mockHeadersGet.mockReset();
+    mockLogWarn.mockReset();
+    vi.stubEnv("PUBLIC_ORIGINS", PRODUCTION_ORIGINS);
+    vi.stubEnv("VERCEL_ENV", "");
+    vi.stubEnv("VERCEL_URL", "");
+    vi.stubEnv("VERCEL_BRANCH_URL", "");
   });
 
-  it("returns http for localhost (local dev)", async () => {
-    mockHeaders({
-      "x-forwarded-host": null,
-      host: "localhost:3000",
-      "x-forwarded-proto": null,
-    });
-
-    const url = await getBaseUrl();
-    expect(url).toBe("http://localhost:3000");
+  afterEach(() => {
+    vi.unstubAllEnvs();
   });
 
-  it("returns http for 127.0.0.1 loopback", async () => {
-    mockHeaders({
-      "x-forwarded-host": null,
-      host: "127.0.0.1:3000",
-      "x-forwarded-proto": null,
-    });
+  it("returns the primary origin when no host headers are present", async () => {
+    mockHeaders({ "x-forwarded-host": null, host: null });
 
-    const url = await getBaseUrl();
-    expect(url).toBe("http://127.0.0.1:3000");
+    expect(await getBaseUrl()).toBe("https://lafiya.xyz");
+    expect(mockLogWarn).not.toHaveBeenCalled();
   });
 
-  it("returns https for a Vercel preview URL (x-forwarded-host + x-forwarded-proto)", async () => {
+  it("never produces a link to an attacker host from X-Forwarded-Host", async () => {
     mockHeaders({
-      "x-forwarded-host": "my-app-git-feat-abc123.vercel.app",
-      host: "my-app-git-feat-abc123.vercel.app",
+      "x-forwarded-host": "evil.example",
+      host: "lafiya.xyz",
       "x-forwarded-proto": "https",
     });
 
     const url = await getBaseUrl();
-    expect(url).toBe("https://my-app-git-feat-abc123.vercel.app");
+    expect(url).toBe("https://lafiya.xyz");
+    expect(url).not.toContain("evil.example");
+    expect(mockLogWarn).toHaveBeenCalledWith(
+      "host_header_rejected",
+      expect.objectContaining({
+        host: "evil.example",
+        fallback: "https://lafiya.xyz",
+      }),
+    );
   });
 
-  it("prefers x-forwarded-host over host header", async () => {
+  it("never produces a link to an attacker host from Host when no forwarded host is set", async () => {
     mockHeaders({
-      "x-forwarded-host": "example.com",
-      host: "10.0.0.1:3000",
+      "x-forwarded-host": null,
+      host: "evil.example",
       "x-forwarded-proto": "https",
     });
 
-    const url = await getBaseUrl();
-    expect(url).toBe("https://example.com");
+    expect(await getBaseUrl()).toBe("https://lafiya.xyz");
+    expect(mockLogWarn).toHaveBeenCalledWith(
+      "host_header_rejected",
+      expect.objectContaining({ host: "evil.example" }),
+    );
   });
 
-  it("infers https for a non-loopback host when x-forwarded-proto is absent", async () => {
+  it("ignores X-Forwarded-Proto and does not introduce a scheme or port", async () => {
     mockHeaders({
-      "x-forwarded-host": null,
-      host: "example.com",
-      "x-forwarded-proto": null,
-    });
-
-    const url = await getBaseUrl();
-    expect(url).toBe("https://example.com");
-  });
-
-  it("respects explicit x-forwarded-proto even for loopback host", async () => {
-    // Unusual but possible behind some proxies.
-    mockHeaders({
-      "x-forwarded-host": null,
-      host: "localhost:3000",
-      "x-forwarded-proto": "https",
-    });
-
-    const url = await getBaseUrl();
-    expect(url).toBe("https://localhost:3000");
-  });
-
-  it("falls back to localhost:3000 when all headers are absent", async () => {
-    mockHeaders({
-      "x-forwarded-host": null,
+      "x-forwarded-host": "lafiya.xyz:8443",
       host: null,
-      "x-forwarded-proto": null,
+      "x-forwarded-proto": "http",
     });
 
-    const url = await getBaseUrl();
-    expect(url).toBe("http://localhost:3000");
+    expect(await getBaseUrl()).toBe("https://lafiya.xyz");
   });
 
-  it("does not include a trailing slash", async () => {
+  it("selects an allowed alternate origin named by the forwarded host", async () => {
     mockHeaders({
-      "x-forwarded-host": "example.com",
+      "x-forwarded-host": "www.lafiya.xyz",
+      host: "lafiya.xyz",
+      "x-forwarded-proto": "https",
+    });
+
+    expect(await getBaseUrl()).toBe("https://www.lafiya.xyz");
+    expect(mockLogWarn).not.toHaveBeenCalled();
+  });
+
+  it("matches the forwarded host case-insensitively", async () => {
+    mockHeaders({ "x-forwarded-host": "WWW.Lafiya.XYZ", host: null });
+
+    expect(await getBaseUrl()).toBe("https://www.lafiya.xyz");
+  });
+
+  it("uses only the first entry of a comma-separated forwarded host list", async () => {
+    mockHeaders({
+      "x-forwarded-host": "www.lafiya.xyz, evil.example",
       host: null,
-      "x-forwarded-proto": "https",
     });
 
-    const url = await getBaseUrl();
-    expect(url.endsWith("/")).toBe(false);
+    expect(await getBaseUrl()).toBe("https://www.lafiya.xyz");
   });
 
-  it("handles production domain without port", async () => {
-    mockHeaders({
-      "x-forwarded-host": "lafiya-web.vercel.app",
-      host: "lafiya-web.vercel.app",
-      "x-forwarded-proto": "https",
+  it("returns no trailing slash", async () => {
+    mockHeaders({ "x-forwarded-host": "lafiya.xyz", host: null });
+
+    expect((await getBaseUrl()).endsWith("/")).toBe(false);
+  });
+
+  it("keeps local development working with the built-in local origins", async () => {
+    vi.stubEnv("PUBLIC_ORIGINS", "");
+    mockHeaders({ "x-forwarded-host": null, host: "localhost:3000" });
+
+    expect(await getBaseUrl()).toBe("http://localhost:3000");
+  });
+
+  it("falls back to the local origin for an unknown host when nothing is configured", async () => {
+    vi.stubEnv("PUBLIC_ORIGINS", "");
+    mockHeaders({ "x-forwarded-host": "evil.example", host: null });
+
+    expect(await getBaseUrl()).toBe("http://localhost:3000");
+  });
+
+  describe("preview deployments", () => {
+    beforeEach(() => {
+      vi.stubEnv("PUBLIC_ORIGINS", "https://lafiya.xyz");
+      vi.stubEnv("VERCEL_ENV", "preview");
+      vi.stubEnv("VERCEL_URL", "my-app-git-feat-abc123.vercel.app");
+      vi.stubEnv("VERCEL_BRANCH_URL", "my-app-git-feat.vercel.app");
     });
 
-    const url = await getBaseUrl();
-    expect(url).toBe("https://lafiya-web.vercel.app");
+    it("produces the preview deployment's own link", async () => {
+      mockHeaders({
+        "x-forwarded-host": "my-app-git-feat-abc123.vercel.app",
+        host: "my-app-git-feat-abc123.vercel.app",
+        "x-forwarded-proto": "https",
+      });
+
+      expect(await getBaseUrl()).toBe(
+        "https://my-app-git-feat-abc123.vercel.app",
+      );
+    });
+
+    it("produces the branch alias link", async () => {
+      mockHeaders({ "x-forwarded-host": "my-app-git-feat.vercel.app" });
+
+      expect(await getBaseUrl()).toBe("https://my-app-git-feat.vercel.app");
+    });
+
+    it("ignores PUBLIC_ORIGINS and rejects production hosts on previews", async () => {
+      mockHeaders({ "x-forwarded-host": "lafiya.xyz" });
+
+      expect(await getBaseUrl()).toBe(
+        "https://my-app-git-feat-abc123.vercel.app",
+      );
+      expect(mockLogWarn).toHaveBeenCalledWith(
+        "host_header_rejected",
+        expect.anything(),
+      );
+    });
   });
 });
