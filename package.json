@@ -68,6 +68,8 @@
     "db:stop": "npx supabase stop",
     "hooks:install": "git config core.hooksPath .githooks",
     "ci:check-action-pins": "node scripts/check-action-pins.mjs",
+    "ci:check-install-scripts": "node scripts/check-install-scripts.mjs",
+    "rebuild:allowlisted": "node scripts/rebuild-allowlisted.mjs",
     "ci:test-impact": "node scripts/test-impact.mjs",
     "contracts:check": "node scripts/check-schema-compat.mjs",
     "soroban:snapshot": "node scripts/soroban-schema-snapshot.mjs --write",

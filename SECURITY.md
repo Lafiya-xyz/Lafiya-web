@@ -112,6 +112,24 @@ We aim to acknowledge receipt of a report within **48 hours** and provide a full
 
 We request that you do not publicly disclose details of the vulnerability until a fix has been released.
 
+## Dependency Install Scripts
+
+Dependency `preinstall`, `install` and `postinstall` scripts run arbitrary code during `npm ci`. They are a common route for supply-chain compromise, so they are disabled by default:
+
+- **Default**: `.npmrc` sets `ignore-scripts=true`. CI, the Docker build (`npm ci --ignore-scripts`), the devcontainer and local installs do not run dependency install scripts.
+- **Allowlist**: `scripts/install-script-allowlist.json` lists each reviewed `name@version` that is allowed to declare install scripts. Entries are pinned to an exact version. Entries with `"rebuild": true` are rebuilt explicitly by `npm run rebuild:allowlisted` (`scripts/rebuild-allowlisted.mjs`), which only runs when the installed version matches the pin.
+- **Enforcement**: `npm run ci:check-install-scripts` (run in the `Supply chain` workflow) fails when `package-lock.json` contains an install-script package that is not on the allowlist, and prints the package name and version.
+
+### Reviewing a new install script
+
+1. Identify the package and version from the failing check output, and confirm why it is needed.
+2. Read the install script (`node_modules/<pkg>/package.json` → `scripts`) and any files it executes or downloads. Check whether the native binary can come from an optional dependency instead.
+3. Prefer removing or replacing the dependency. Native dependencies must not be replaced as part of this review. Keep them as they are unless the change is scoped separately.
+4. Add an entry to `scripts/install-script-allowlist.json` with `name`, exact `version`, `rebuild` (true only if an explicit `npm rebuild` is required), and a `reason`.
+5. Get a security reviewer to approve the PR. Changes to the allowlist are security-sensitive and must not be self-approved.
+
+Bumping a dependency that has an allowlisted install script changes its pinned version, so the same review applies to the new version.
+
 ## Source Integrity: Signed Commits and Protected Tags
 
 Supply-chain integrity extends to the source itself. Unsigned commits and mutable tags allow impersonation of maintainers, so the following controls are enforced:
