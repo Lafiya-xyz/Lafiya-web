@@ -201,6 +201,13 @@ function wrap(
 const list = (v: string[] | null) =>
   v && v.length > 0 ? v.join(", ") : "None recorded";
 
+/**
+ * Issue #1043: a null special-category list was withheld, not empty, so it
+ * must never print as "None recorded".
+ */
+const specialList = (v: string[] | null) =>
+  v === null ? "Not included on this copy" : list(v);
+
 type Block =
   | {
       tag: "H1" | "H2" | "P";
@@ -241,8 +248,12 @@ export function cardBlocks(
       { tag: "P", text: value, size: 13, boxed },
     );
   field("Allergies", list(card.allergies), true);
-  field("Current medications", list(card.medications), true);
-  field("Chronic conditions / implants", list(card.chronic_conditions), true);
+  field("Current medications", specialList(card.medications), true);
+  field(
+    "Chronic conditions / implants",
+    specialList(card.chronic_conditions),
+    true,
+  );
   field("Blood group", card.blood_group ?? "Withheld", true);
   field("Genotype", card.genotype ?? "Withheld", true);
   if (card.emergency_contacts && card.emergency_contacts.length > 0) {
@@ -317,8 +328,8 @@ export function largePrintBlocks(card: PrintableCard): Block[] {
       { tag: "P", text: value, size: 22 },
     );
   field("Allergies", list(card.allergies));
-  field("Current medications", list(card.medications));
-  field("Chronic conditions / implants", list(card.chronic_conditions));
+  field("Current medications", specialList(card.medications));
+  field("Chronic conditions / implants", specialList(card.chronic_conditions));
   field("Blood group", card.blood_group ?? "Withheld");
   field("Genotype", card.genotype ?? "Withheld");
   if (card.emergency_contacts && card.emergency_contacts.length > 0) {

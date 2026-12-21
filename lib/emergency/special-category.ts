@@ -23,3 +23,18 @@ export function isSpecialCategoryField(
 ): field is SpecialCategoryField {
   return (SPECIAL_CATEGORY_FIELDS as readonly string[]).includes(field);
 }
+
+/**
+ * Returns a copy of `card` with every special-category field set to null
+ * unless it is listed in `enabled`. Null means "withheld", never "none".
+ */
+export function withSpecialCategoryWithheld<T extends object>(
+  card: T,
+  enabled: readonly SpecialCategoryField[] = [],
+): T {
+  const out: Record<string, unknown> = { ...card };
+  for (const field of SPECIAL_CATEGORY_FIELDS) {
+    if (!enabled.includes(field)) out[field] = null;
+  }
+  return out as T;
+}

@@ -1,6 +1,10 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import {
+  SPECIAL_CATEGORY_FIELDS,
+  withSpecialCategoryWithheld,
+} from "@/lib/emergency/special-category";
 import { logError } from "@/lib/logging/logger";
 import { buildCardPdf, buildLargePrintCardPdf } from "@/lib/pdf/accessible-card";
 import { createClient } from "@/lib/supabase/server";
@@ -19,6 +23,12 @@ const requestSchema = z.object({
   cardPin: z
     .string()
     .regex(/^[0-9]{4,10}$/)
+    .optional(),
+  // Issue #1043: special-category fields are printed only when explicitly
+  // enabled for this copy; otherwise they are withheld.
+  specialCategory: z
+    .array(z.enum(SPECIAL_CATEGORY_FIELDS))
+    .max(SPECIAL_CATEGORY_FIELDS.length)
     .optional(),
   card: z.object({
     name: z.string().max(200).nullable(),
@@ -78,7 +88,11 @@ export async function POST(request: Request) {
   }
 
   try {
-    const { card, cardUrl, cardPin } = parsed.data;
+    const { cardUrl, cardPin, specialCategory } = parsed.data;
+    const card = withSpecialCategoryWithheld(
+      parsed.data.card,
+      specialCategory ?? [],
+    );
     if (format === "large-print") {
       const pdf = buildLargePrintCardPdf(card);
       return new NextResponse(new Uint8Array(pdf), {
