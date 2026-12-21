@@ -246,6 +246,57 @@ registerEventCatalogEntry({
   },
 });
 
+/**
+ * subject:erasure_requested (issue #1046)
+ *
+ * Emitted once per partner that received the subject's data, when the subject
+ * deletes their account. `subject_ref` is the pairwise subject id for that
+ * partner (keyed HMAC, not the raw user id). No other subject data is carried.
+ */
+const erasureRequestedV1Schema = z.object({
+  schema_version: z.literal(1),
+  partner_id: z.string().min(1).max(128),
+  subject_ref: z.string().regex(/^[0-9a-f]{64}$/),
+  notice_id: z.string().uuid(),
+  requested_at: z.iso.datetime(),
+});
+
+export type ErasureRequestedV1 = z.infer<typeof erasureRequestedV1Schema>;
+
+registerOutboxSchema({
+  key: "subject:erasure_requested",
+  currentVersion: 1,
+  versions: [{ version: 1, schema: erasureRequestedV1Schema }],
+});
+
+registerEventCatalogEntry({
+  key: "subject:erasure_requested",
+  channel: "subject/erasure_requested",
+  summary:
+    "Emitted per partner holding a subject's data when the subject deletes their account; partners acknowledge erasure against an SLA.",
+  producer: {
+    id: "account-deletion",
+    description: "Account deletion path (outbox producer).",
+  },
+  consumers: [
+    {
+      id: "outbox-dispatcher",
+      description: "Records the notice as queued for the partner.",
+    },
+    {
+      id: "partner-erasure-notices",
+      description: "Partner pulls open notices and acknowledges erasure.",
+    },
+  ],
+  classification: {
+    schema_version: "public",
+    partner_id: "internal",
+    subject_ref: "pii",
+    notice_id: "internal",
+    requested_at: "public",
+  },
+});
+
 // ─── Upcast helpers ──────────────────────────────────────────────────────────
 
 export type UpcastResult =

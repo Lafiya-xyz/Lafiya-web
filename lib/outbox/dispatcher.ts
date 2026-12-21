@@ -34,6 +34,7 @@ import { createWorkloadClient } from "@/lib/supabase/workload";
 import { logError, logInfo, logWarn } from "@/lib/logging/logger";
 import { invalidateAttestationCache } from "@/lib/stellar/attestation-cache-invalidation";
 import { parseInboxPayload } from "@/lib/notifications/inbox";
+import { handleErasureRequested } from "@/lib/privacy/erasure";
 import {
   assertDocumentedEvent,
   isDocumentedEvent,
@@ -108,6 +109,7 @@ const handleUserNotification: OutboxHandler = async (row) => {
 export const HANDLERS: OutboxHandlerRegistry = new Map<string, OutboxHandler>([
   ["record_revision:record_saved", handleRecordSaved],
   ["user_notification:security_event", handleUserNotification],
+  ["subject:erasure_requested", handleErasureRequested],
 ]);
 
 /**
@@ -119,6 +121,7 @@ export const HANDLERS: OutboxHandlerRegistry = new Map<string, OutboxHandler>([
 export const BUILT_IN_EVENT_TYPES = [
   "record_revision:record_saved",
   "user_notification:security_event",
+  "subject:erasure_requested",
 ] as const;
 
 // ─── Dispatcher core ────────────────────────────────────────────────────────

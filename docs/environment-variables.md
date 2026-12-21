@@ -11,6 +11,7 @@ Copy `.env.example` to `.env.local` and fill in the values. Variables marked **R
 | Variable | Required | Exposure | Classification | Validation rule |
 |---|---|---|---|---|
 | `ACCOUNT_LINKAGE_HMAC_SECRET` | Optional | server | secret | `z.preprocess((value) =>typeof value === "string" && value.trim() === "" ? undefined : value,z.string().min(32).optional(),)` |
+| `PARTNER_SUBJECT_ID_SECRET` | Optional | server | secret | `z.preprocess((value) =>typeof value === "string" && value.trim() === "" ? undefined : value,z.string().min(32).optional(),)` |
 | `ATTESTATION_APPROVED_WASM_HASHES` | Optional | server | public | `optionalString` |
 | `ATTESTATION_CACHE_TTL_SECONDS` | Optional | server | public | `z.coerce.number().int().positive().max(3600).optional()` |
 | `ATTESTATION_CONTRACT_ID` | Optional | server | public | `optionalString` |

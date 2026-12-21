@@ -1,3 +1,7 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+
+import { serverEnv } from "@/lib/env-server";
+import { enqueueErasureNotices } from "@/lib/privacy/erasure";
 import type { createAdminClient } from "@/lib/supabase/admin";
 import { voidWalletPasses } from "@/lib/wallet-passes/updates-runtime";
 
@@ -33,6 +37,21 @@ export async function deleteAccountAndData(
   admin: AdminClient,
   userId: string,
 ): Promise<void> {
+  // 00. Partner erasure (issue #1046): queue an erasure notice for every
+  //     partner holding this subject's data before anything is destroyed. If
+  //     this fails nothing has been shredded and the user can retry; a re-run
+  //     queues nothing new. Without the pairwise-id secret the partners cannot
+  //     be identified, so deletion fails closed.
+  if (!serverEnv.PARTNER_SUBJECT_ID_SECRET) {
+    throw new Error("PARTNER_SUBJECT_ID_SECRET is not configured");
+  }
+  await enqueueErasureNotices({
+    admin: admin as unknown as SupabaseClient,
+    secret: serverEnv.PARTNER_SUBJECT_ID_SECRET,
+    userId,
+    now: new Date(),
+  });
+
   // 0. Crypto-shred: destroy the per-user DEK before deleting any rows so that
   //    residual ciphertext in backups becomes undecryptable. The audit row
   //    records only the event and a key fingerprint, never PHI.
