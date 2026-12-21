@@ -79,7 +79,6 @@
     "release:verify-gate": "node scripts/verify-release-gate.mjs",
     "db:audit-rls": "node scripts/audit-rls.mjs",
     "db:drift": "node scripts/check-schema-drift.mjs",
-    "phi:unread": "node scripts/phi-unread-columns.mjs --check",
     "deps:health": "node scripts/dependency-health.mjs",
     "db:upgrade-rehearsal": "node scripts/pg-upgrade-rehearsal.mjs",
     "turbo": "turbo run",
