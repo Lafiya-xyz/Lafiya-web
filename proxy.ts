@@ -7,6 +7,10 @@ import {
 
 import { clientEnv } from "@/lib/env";
 import {
+  checkSessionLifetime,
+  endSessionByPolicy,
+} from "@/lib/sessions/lifetime";
+import {
   createSessionTouchThrottle,
   sessionIdFromAccessToken,
 } from "@/lib/sessions/throttle";
@@ -15,6 +19,10 @@ import type { Database } from "@/lib/supabase/types";
 
 const PROTECTED_PREFIXES = ["/profile"];
 const AUTH_ONLY_PATHS = ["/signin", "/signup"];
+const CSP_REPORT_PATH = "/api/csp-report";
+const CSP_REPORT_ENDPOINT_NAME = "csp-endpoint";
+const ANALYTICS_PATH = "/api/analytics";
+const sessionTouchThrottle = createSessionTouchThrottle();
 
 // Roles are stored in app_metadata, which can only be written by the service
 // role. Never trust user_metadata here — it is user-writable.
@@ -28,7 +36,23 @@ function getAdminRoles(user: { app_metadata?: Record<string, unknown> } | null) 
   );
 }
 
-export async function proxy(request: NextRequest) {
+/**
+ * Issue #1041: a session that hit its idle or absolute lifetime is revoked
+ * and the user is sent to sign-in with a reason code. signOut() has already
+ * queued the cookie clearing on `cookiesFrom`, so copy it to the redirect.
+ */
+function sessionExpiredRedirect(request: NextRequest, cookiesFrom: NextResponse) {
+  const signInUrl = new URL("/signin", request.url);
+  signInUrl.searchParams.set("next", request.nextUrl.pathname);
+  signInUrl.searchParams.set("reason", "session_expired");
+  const redirect = NextResponse.redirect(signInUrl);
+  for (const cookie of cookiesFrom.cookies.getAll()) {
+    redirect.cookies.set(cookie);
+  }
+  return redirect;
+}
+
+export async function proxy(request: NextRequest, event?: NextFetchEvent) {
   // Issue #520: this is a high-frequency, unauthenticated, browser-fired
   // endpoint -- it must never wait on (or be redirected by) the session
   // check below, so it is excluded from the whole auth pipeline, not just
@@ -67,17 +91,39 @@ export async function proxy(request: NextRequest) {
     data: { user },
   } = await supabase.auth.getUser();
 
+  const { pathname } = request.nextUrl;
+  const isPublicCard = pathname === "/card" || pathname.startsWith("/card/");
+  const isAnalytics = pathname === ANALYTICS_PATH;
+
+  let sessionEnded = false;
   if (user) {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const sessionId = sessionIdFromAccessToken(session?.access_token);
+
+    // Issue #1041: idle and absolute lifetimes per role. Checked before the
+    // touch so an expired session is never refreshed. The public card page is
+    // served without a redirect, but the session is still ended.
+    if (sessionId) {
+      const lifetime = await checkSessionLifetime(supabase, {
+        isAdmin: getAdminRoles(user).length > 0,
+        now: Date.now(),
+      });
+      if (lifetime.status === "expired") {
+        sessionEnded = true;
+        await endSessionByPolicy(supabase, lifetime);
+        await supabase.auth.signOut({ scope: "local" });
+        if (!isPublicCard) return sessionExpiredRedirect(request, response);
+      }
+    }
+
     // Last-seen for the sessions panel (#523). getUser() above has already
     // verified the token with the Auth server. The session id read here is
     // only a throttle key: touch_my_session() takes the real one from the
     // JWT Postgres verifies, and rewrites last_seen_at at most once per
     // five minutes.
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    const sessionId = sessionIdFromAccessToken(session?.access_token);
-    if (sessionId && sessionTouchThrottle.shouldTouch(sessionId)) {
+    if (sessionId && !sessionEnded && sessionTouchThrottle.shouldTouch(sessionId)) {
       const { browser, os } = coarseUserAgent(
         request.headers.get("user-agent"),
       );
@@ -91,10 +137,6 @@ export async function proxy(request: NextRequest) {
       if (event) event.waitUntil(touch);
     }
   }
-
-  const { pathname } = request.nextUrl;
-  const isPublicCard = pathname === "/card" || pathname.startsWith("/card/");
-  const isAnalytics = pathname === ANALYTICS_PATH;
 
   if (isAnalytics) {
     // The analytics beacon is cookieless and must not be cached, indexed, or

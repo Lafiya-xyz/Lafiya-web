@@ -1196,6 +1196,18 @@ export type Database = {
         Args: Record<string, never>;
         Returns: number;
       };
+      my_session_lifetime: {
+        Args: Record<string, never>;
+        Returns: {
+          issued_at_ms: number;
+          last_seen_at_ms: number;
+          is_chw: boolean;
+        }[];
+      };
+      end_my_session_by_policy: {
+        Args: { p_reason: "idle_timeout" | "absolute_timeout"; p_tiers: string[] };
+        Returns: boolean;
+      };
       rate_limit_record_failure: {
         Args: { p_key: string };
         Returns: RateLimitRecordFailureRow[];
