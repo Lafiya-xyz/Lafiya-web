@@ -1,6 +1,7 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import { consumeOperationCost, costBudgetDenied } from "@/lib/gcra-limit";
 import { logError } from "@/lib/logging/logger";
 import { buildCardPdf, buildLargePrintCardPdf } from "@/lib/pdf/accessible-card";
 import { createClient } from "@/lib/supabase/server";
@@ -75,6 +76,16 @@ export async function POST(request: Request) {
       { error: "Unsupported format." },
       { status: 400 },
     );
+  }
+
+  // Issue #1030: PDF rendering is CPU-heavy, so it draws on the account's
+  // cost-weighted budget rather than only the per-request limit.
+  const limit = await consumeOperationCost(
+    format === "large-print" ? "card-pdf-large-print" : "card-pdf",
+    user.id,
+  );
+  if (!limit.allowed) {
+    return costBudgetDenied(limit);
   }
 
   try {

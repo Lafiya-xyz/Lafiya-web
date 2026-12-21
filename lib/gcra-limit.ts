@@ -30,6 +30,14 @@
  * `Retry-After` when the request is denied (issue #939).
  */
 
+import { NextResponse } from "next/server";
+
+import {
+  type CostedOperation,
+  COST_BUDGET_BURST,
+  COST_BUDGET_PERIOD_SECONDS,
+  OPERATION_COST_UNITS,
+} from "@/lib/rate-limit-model";
 import { createAdminClient } from "@/lib/supabase/admin";
 
 // ─── Public interface ────────────────────────────────────────────────────────
@@ -97,6 +105,43 @@ export async function gcraConsume(
     retryAfter: row.retry_after_seconds,
     resetAt: Math.floor(new Date(row.reset_at).getTime() / 1000),
   };
+}
+
+// ─── Cost-weighted budgets (issue #1030) ─────────────────────────────────────
+
+/**
+ * Charge one `operation` against the per-account compute budget for `actorId`.
+ * The weight comes from `OPERATION_COST_UNITS`; the budget is shared across
+ * all expensive operations for that account.
+ */
+export function consumeOperationCost(
+  operation: CostedOperation,
+  actorId: string,
+): Promise<LimiterResult> {
+  return gcraConsume(
+    `cost-budget:${actorId}`,
+    COST_BUDGET_BURST,
+    COST_BUDGET_PERIOD_SECONDS,
+    OPERATION_COST_UNITS[operation],
+  );
+}
+
+/**
+ * 429 response for a denied cost charge. `RateLimit` headers report the
+ * remaining budget in compute units; the message tells the user how long to
+ * wait so the UI can explain it.
+ */
+export function costBudgetDenied(result: LimiterResult): NextResponse {
+  const wait = Math.max(1, result.retryAfter);
+  return NextResponse.json(
+    {
+      error: `Too many card and wallet requests in a short time. Please wait ${wait} second${wait === 1 ? "" : "s"} and try again.`,
+    },
+    {
+      status: 429,
+      headers: limiterHeaders(result, COST_BUDGET_BURST, COST_BUDGET_PERIOD_SECONDS),
+    },
+  );
 }
 
 // ─── Standard headers ────────────────────────────────────────────────────────
