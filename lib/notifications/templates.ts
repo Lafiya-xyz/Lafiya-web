@@ -14,6 +14,8 @@
  * If a requested locale is absent for a template, `en` is used as the fallback.
  */
 
+import { DomainError } from "@/lib/errors/domain-error";
+
 import type { RenderedMessage, SupportedLocale } from "./types";
 
 // ─── PHI lint ───────────────────────────────────────────────────────────────
@@ -48,10 +50,10 @@ const PHI_BLOCKLIST = new Set([
 function assertNoPhi(vars: Record<string, string>): void {
   for (const key of Object.keys(vars)) {
     if (PHI_BLOCKLIST.has(key.toLowerCase())) {
-      throw new Error(
-        `Notification template variable "${key}" is a PHI/sensitive field and ` +
-          `must not be sent to notification providers.`,
-      );
+      // Only the field name is recorded: it is a fixed key, never a value.
+      throw new DomainError("NOTIFICATION_PHI_FIELD_BLOCKED", {
+        details: { field: key },
+      });
     }
   }
 }
@@ -245,15 +247,17 @@ export function renderTemplate(
 
   const localeMap = TEMPLATES[templateId];
   if (!localeMap) {
-    throw new Error(`Unknown notification template: "${templateId}"`);
+    throw new DomainError("NOTIFICATION_TEMPLATE_UNKNOWN", {
+      details: { templateId },
+    });
   }
 
   // Locale fallback: requested locale → "en".
   const message = localeMap[locale] ?? localeMap["en"];
   if (!message) {
-    throw new Error(
-      `Template "${templateId}" has no definition for locale "${locale}" and no "en" fallback.`,
-    );
+    throw new DomainError("NOTIFICATION_TEMPLATE_LOCALE_MISSING", {
+      details: { templateId, locale },
+    });
   }
 
   const interpolate = (str: string) =>

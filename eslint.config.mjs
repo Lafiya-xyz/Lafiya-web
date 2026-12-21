@@ -29,6 +29,26 @@ const eslintConfig = defineConfig([
     },
   },
   {
+    // Issue #1021: converted domain modules throw DomainError from lib/errors/
+    // so every failure carries a stable, catalogued code. Tests are exempt.
+    files: [
+      "lib/emergency/**/*.{ts,tsx}",
+      "lib/account/**/*.{ts,tsx}",
+      "lib/notifications/**/*.{ts,tsx}",
+    ],
+    ignores: ["**/*.test.{ts,tsx}"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "ThrowStatement > NewExpression[callee.name='Error']",
+          message:
+            "Throw a DomainError from lib/errors/ with a catalogued code instead of `new Error(...)` (Issue #1021).",
+        },
+      ],
+    },
+  },
+  {
     // The logger's own console.log call is the intended sink, not a leftover.
     files: ["lib/logging/logger.ts"],
     rules: {

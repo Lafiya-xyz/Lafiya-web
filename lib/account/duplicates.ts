@@ -2,6 +2,7 @@ import "server-only";
 
 import { createHmac } from "node:crypto";
 
+import { DomainError } from "@/lib/errors/domain-error";
 import { nameMatchKey } from "@/lib/i18n/name-match-key";
 import type { createAdminClient } from "@/lib/supabase/admin";
 
@@ -92,7 +93,7 @@ export async function syncBlockingKeys(
     .from("patient_blocking_keys")
     .delete()
     .eq("user_id", userId);
-  if (deleteError) throw new Error("BLOCKING_KEYS_UNAVAILABLE");
+  if (deleteError) throw new DomainError("BLOCKING_KEYS_UNAVAILABLE");
   if (keys.length === 0) return;
   const { error } = await admin.from("patient_blocking_keys").insert(
     keys.map((key) => ({
@@ -101,7 +102,7 @@ export async function syncBlockingKeys(
       key_hash: key.keyHash,
     })),
   );
-  if (error) throw new Error("BLOCKING_KEYS_UNAVAILABLE");
+  if (error) throw new DomainError("BLOCKING_KEYS_UNAVAILABLE");
 }
 
 /** Only a count is ever revealed to the owner before dual verification. */
@@ -112,6 +113,6 @@ export async function countDuplicateCandidates(
   const { data, error } = await admin.rpc("count_duplicate_candidates", {
     p_user_id: userId,
   });
-  if (error) throw new Error("DUPLICATE_CHECK_UNAVAILABLE");
+  if (error) throw new DomainError("DUPLICATE_CHECK_UNAVAILABLE");
   return data ?? 0;
 }

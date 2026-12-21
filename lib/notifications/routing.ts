@@ -7,6 +7,8 @@
  * transactional (DND-bypassing) route. See docs/operations/sms-sender-id-routing.md.
  */
 
+import { DomainError } from "@/lib/errors/domain-error";
+
 import { TEMPLATE_IDS } from "./templates";
 
 export type RouteClass = "transactional" | "promotional";
@@ -78,12 +80,15 @@ export function validateSmsRouting(
     }
   }
   if (problems.length) {
-    throw new Error(`SMS routing validation failed:\n- ${problems.join("\n- ")}`);
+    throw new DomainError("SMS_ROUTING_INVALID", {
+      details: { problemCount: problems.length },
+    });
   }
 }
 
 export function routeFor(template: string): TemplateRoute {
   const route = TEMPLATE_ROUTES[template];
-  if (!route) throw new Error(`No SMS route for template "${template}"`);
+  if (!route)
+    throw new DomainError("SMS_ROUTE_NOT_FOUND", { details: { template } });
   return route;
 }

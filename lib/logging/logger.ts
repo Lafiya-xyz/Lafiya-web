@@ -1,5 +1,7 @@
 import * as Sentry from "@sentry/nextjs";
 
+import { isDomainError } from "../errors/domain-error";
+
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
 // Log level hierarchy: debug < info < warn < error
@@ -422,7 +424,13 @@ export function logError(
         }
         // Never send the original error to telemetry. Database/provider error
         // messages may interpolate identifiers which are not safe to retain.
-        Sentry.captureException(new Error(redactString(error.message)));
+        const telemetryError = new Error(redactString(error.message));
+        if (isDomainError(error)) {
+          // Domain errors are grouped by their stable catalogue code (#1021).
+          telemetryError.name = error.code;
+          scope.setTag("error.code", error.code);
+        }
+        Sentry.captureException(telemetryError);
       });
     } else if (error) {
       Sentry.captureMessage(redactString(message), {
