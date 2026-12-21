@@ -360,6 +360,7 @@ export function generateCeremony({
 
     const recovered = combineShares(shares.slice(0, threshold));
     const recoveredPublicKey = encodePublicKey(rawPublicKeyFromSeed(recovered));
+    recovered.fill(0);
     if (recoveredPublicKey !== publicKey) throw new Error("self-check failed: shares do not reconstruct key");
   } finally {
     seed.fill(0);
