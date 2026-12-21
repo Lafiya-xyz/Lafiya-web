@@ -546,6 +546,16 @@ export type RateLimitRow = {
   updated_at: string;
 };
 
+/** Row shape of public.legal_holds (Issue #1045). */
+export type LegalHoldRow = {
+  id: string;
+  table_name: string;
+  subject_key: string;
+  reason: string;
+  placed_at: string;
+  released_at: string | null;
+};
+
 /** Return row shape of public.rate_limit_record_failure(p_key text). */
 export type RateLimitRecordFailureRow = {
   attempts: number;
@@ -763,6 +773,13 @@ export type Database = {
       funnel_daily_counts: {
         Row: FunnelDailyCountRow;
         // Written only through funnel_increment().
+        Insert: never;
+        Update: never;
+        Relationships: [];
+      };
+      legal_holds: {
+        Row: LegalHoldRow;
+        // Service-role tooling only; no client access (RLS, no policies).
         Insert: never;
         Update: never;
         Relationships: [];

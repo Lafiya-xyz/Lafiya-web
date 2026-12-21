@@ -38,6 +38,15 @@
       "maxStalenessSeconds": 600
     },
     {
+      "name": "retention-purge",
+      "path": "/api/internal/retention-purge",
+      "schedule": "23 4 * * *",
+      "owner": "platform",
+      "maxDurationSeconds": 60,
+      "idempotency": "Deletes only rows already past their retention age and not under a legal hold; lease-guarded (job_leases); resumable across runs.",
+      "maxStalenessSeconds": 129600
+    },
+    {
       "name": "readiness",
       "path": "/api/internal/readiness",
       "manualOnly": true,

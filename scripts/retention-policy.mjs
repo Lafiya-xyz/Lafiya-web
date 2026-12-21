@@ -159,6 +159,11 @@ export function validateRetentionPolicy({ categories, tables }) {
       if (!isDuration) {
         problems.push(`${where}: purge_job needs a P<n>D retention`);
       }
+      if (key.endsWith("*")) {
+        problems.push(
+          `${where}: purge_job must name one table, not a prefix family`,
+        );
+      }
       if (rule.key_column === "none") {
         problems.push(
           `${where}: purge_job needs a subject key_column so legal holds can apply`,
