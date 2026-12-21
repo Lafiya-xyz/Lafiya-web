@@ -1,0 +1,14 @@
+{
+  "profiles": [
+    "name",
+    "date_of_birth",
+    "photo_url",
+    "language",
+    "blood_group",
+    "genotype",
+    "allergies",
+    "medications",
+    "chronic_conditions",
+    "emergency_contacts"
+  ]
+}
