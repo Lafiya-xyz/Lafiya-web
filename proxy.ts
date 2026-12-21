@@ -6,12 +6,21 @@ import {
 } from "next/server";
 
 import { clientEnv } from "@/lib/env";
+import { logEvent, type RouteClass } from "@/lib/logging/logger";
 import {
   createSessionTouchThrottle,
   sessionIdFromAccessToken,
 } from "@/lib/sessions/throttle";
 import { coarseUserAgent } from "@/lib/sessions/user-agent";
 import type { Database } from "@/lib/supabase/types";
+import {
+  BUILD_ID,
+  BUILD_ID_HEADER,
+  DEPLOYMENT_ID_HEADER,
+  detectVersionSkew,
+  VERSION_SKEW_ERROR,
+  type VersionSkewBody,
+} from "@/lib/version-skew/skew";
 
 const PROTECTED_PREFIXES = ["/profile"];
 const AUTH_ONLY_PATHS = ["/signin", "/signup"];
@@ -29,12 +38,54 @@ function getAdminRoles(user: { app_metadata?: Record<string, unknown> } | null) 
 }
 
 export async function proxy(request: NextRequest) {
+  const response = await runProxy(request);
+  // Issue #1020: every response, HTML included, carries the build that served
+  // it, so a client can tell which deployment it is talking to.
+  if (BUILD_ID) response.headers.set(BUILD_ID_HEADER, BUILD_ID);
+  return response;
+}
+
+async function runProxy(request: NextRequest) {
   // Issue #520: this is a high-frequency, unauthenticated, browser-fired
   // endpoint -- it must never wait on (or be redirected by) the session
   // check below, so it is excluded from the whole auth pipeline, not just
   // the redirect logic.
   if (request.nextUrl.pathname === CSP_REPORT_PATH) {
     return NextResponse.next({ request });
+  }
+
+  // Issue #1020: a Server Action from a previous deployment cannot be served
+  // by this build. Reject it with a typed 409 before any auth work, so the
+  // client can reload and keep its input rather than fail opaquely.
+  if (request.headers.has("next-action")) {
+    const skew = detectVersionSkew(
+      request.headers.get(DEPLOYMENT_ID_HEADER) ??
+        request.nextUrl.searchParams.get("dpl"),
+      BUILD_ID,
+    );
+    if (skew) {
+      const { pathname } = request.nextUrl;
+      const isProtected = PROTECTED_PREFIXES.some(
+        (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+      );
+      const routeClass: RouteClass = isProtected ? "authenticated" : "public";
+      logEvent("warn", {
+        event: "version_skew",
+        route_class: routeClass,
+        outcome: "failure",
+        duration_ms: 0,
+        from_build_id: skew.clientBuildId,
+        to_build_id: skew.serverBuildId,
+      });
+      const body: VersionSkewBody = {
+        error: VERSION_SKEW_ERROR,
+        buildId: skew.serverBuildId,
+      };
+      return NextResponse.json(body, {
+        status: 409,
+        headers: { "Cache-Control": "no-store" },
+      });
+    }
   }
 
   let response = NextResponse.next({ request });

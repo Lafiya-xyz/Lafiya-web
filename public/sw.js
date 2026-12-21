@@ -168,6 +168,15 @@ async function engageKillSwitch() {
 // stale revisions without hardcoding a version string.
 let currentVersion = null;
 
+// App-shell caches are named `lafiya--<version>`. Every other cache owned by
+// this worker (envelopes, packs, facilities, kill switch) has a different name
+// under the `lafiya-` prefix and is never pruned by a version change (#1020).
+const SHELL_CACHE_PREFIX = `${CACHE_PREFIX}-`;
+
+function shellCacheName(version) {
+  return `${SHELL_CACHE_PREFIX}${version}`;
+}
+
 self.addEventListener("install", (event) => {
   event.waitUntil(
     (async () => {
@@ -183,7 +192,8 @@ self.addEventListener("install", (event) => {
         throw new Error(`Failed to load ${MANIFEST_URL}: ${response.status}`);
       }
       const manifest = await response.json();
-      const cacheName = `${CACHE_PREFIX}-${manifest.version}`;
+      currentVersion = manifest.version;
+      const cacheName = shellCacheName(manifest.version);
       const cache = await caches.open(cacheName);
       await cache.addAll(manifest.assets);
       await self.skipWaiting();
@@ -200,10 +210,18 @@ self.addEventListener("activate", (event) => {
         await self.clients.claim();
         return;
       }
+      // Issue #1020: drop superseded app shells only. Emergency envelopes, offline
+      // packs and facility shards use other `lafiya-*` names and survive a deploy.
+      // Without a known version we keep every shell rather than guess.
       const keys = await caches.keys();
       await Promise.all(
         keys
-          .filter((key) => key.startsWith(CACHE_PREFIX) && !key.endsWith(currentVersion))
+          .filter(
+            (key) =>
+              currentVersion !== null &&
+              key.startsWith(SHELL_CACHE_PREFIX) &&
+              key !== shellCacheName(currentVersion),
+          )
           .map((key) => caches.delete(key)),
       );
       // Enable navigation preload so the browser starts the network request

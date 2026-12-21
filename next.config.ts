@@ -74,6 +74,19 @@ const securityHeaders = [
     : []),
 ];
 
+/**
+ * One stable identity per build (issue #1020). It feeds `generateBuildId`
+ * (#781), Next's `deploymentId` (which tags asset and Server Action requests
+ * so a stale client can be recognised) and `NEXT_PUBLIC_LAFIYA_BUILD_ID`
+ * (the value the client and proxy compare). Null locally, where Next's
+ * defaults apply and skew detection is inactive.
+ */
+const buildId =
+  process.env.LAFIYA_BUILD_ID ||
+  process.env.VERCEL_GIT_COMMIT_SHA ||
+  process.env.GITHUB_SHA ||
+  null;
+
 const nextConfig: NextConfig = {
   /**
    * Cache Components / Partial Prerendering (Next 16).
@@ -98,11 +111,17 @@ const nextConfig: NextConfig = {
    * which changes `_next/static/<buildId>/` paths and breaks hash equality
    * between two builds of one commit. Falls back to Next's default locally.
    */
-  generateBuildId: async () =>
-    process.env.LAFIYA_BUILD_ID ||
-    process.env.VERCEL_GIT_COMMIT_SHA ||
-    process.env.GITHUB_SHA ||
-    null,
+  generateBuildId: async () => buildId,
+  /**
+   * Deployment skew (issue #1020). Next tags client requests with this ID so
+   * `proxy.ts` can reject Server Actions from a previous build with a typed
+   * 409 instead of an opaque "Failed to find Server Action" failure.
+   * See docs/server-action-compatibility.md.
+   */
+  deploymentId: buildId ?? undefined,
+  env: {
+    NEXT_PUBLIC_LAFIYA_BUILD_ID: buildId ?? "",
+  },
   images: {
     remotePatterns: [
       // Derived from the configured Supabase origin (local dev + hosted).

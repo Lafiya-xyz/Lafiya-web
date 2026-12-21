@@ -23,7 +23,48 @@ vi.mock("@/lib/env", () => ({
   },
 }));
 
+// Issue #1020: pin the running build so the skew guard has a server side.
+vi.mock("@/lib/version-skew/skew", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/version-skew/skew")>()),
+  BUILD_ID: "build-new",
+}));
+
 import { proxy } from "./proxy";
+
+describe("proxy version-skew guard (issue #1020)", () => {
+  it("rejects a Server Action from a previous build with a typed 409", async () => {
+    const request = new NextRequest("http://localhost:3000/profile", {
+      method: "POST",
+      headers: {
+        "next-action": "abc123",
+        "x-deployment-id": "build-old",
+      },
+    });
+
+    const response = await proxy(request);
+
+    expect(response.status).toBe(409);
+    expect(response.headers.get("x-lafiya-build-id")).toBe("build-new");
+    expect(await response.json()).toEqual({
+      error: "version-skew",
+      buildId: "build-new",
+    });
+  });
+
+  it("lets a Server Action from the running build through", async () => {
+    const request = new NextRequest("http://localhost:3000/profile", {
+      method: "POST",
+      headers: {
+        "next-action": "abc123",
+        "x-deployment-id": "build-new",
+      },
+    });
+
+    const response = await proxy(request);
+
+    expect(response.status).not.toBe(409);
+  });
+});
 
 describe("proxy headers for /card/[id]", () => {
   it("matches the caching strategy documented in docs/card-caching-strategy.md", async () => {
