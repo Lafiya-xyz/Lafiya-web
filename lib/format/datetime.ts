@@ -18,7 +18,14 @@ import { intlLocaleFor } from "@/lib/i18n/locales";
  * Issue #925: `pcm` (Nigerian Pidgin) is supported; CLDR has no `pcm` data so
  * it formats with `en-NG` via `intlLocaleFor`.
  */
-export const SUPPORTED_LOCALES = ["en-NG", "pcm", "ha-NG", "yo-NG", "ig-NG"] as const;
+export const SUPPORTED_LOCALES = [
+  "en-NG",
+  "pcm",
+  "ha-NG",
+  "yo-NG",
+  "ig-NG",
+  "fr",
+] as const;
 
 export type SupportedLocale = (typeof SUPPORTED_LOCALES)[number];
 

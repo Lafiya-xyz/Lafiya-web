@@ -8,7 +8,14 @@
  */
 
 /** Locales selectable in the UI, in preference order. */
-export const UI_LOCALES = ["en-NG", "pcm", "ha-NG", "yo-NG", "ig-NG"] as const;
+export const UI_LOCALES = [
+  "en-NG",
+  "pcm",
+  "ha-NG",
+  "yo-NG",
+  "ig-NG",
+  "fr",
+] as const;
 
 export type UiLocale = (typeof UI_LOCALES)[number];
 
@@ -21,6 +28,7 @@ export const UI_LOCALE_NAMES: Record<UiLocale, string> = {
   "ha-NG": "Hausa",
   "yo-NG": "Yorùbá",
   "ig-NG": "Igbo",
+  fr: "Français",
 };
 
 /**
