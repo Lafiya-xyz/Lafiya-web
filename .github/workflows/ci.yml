@@ -36,6 +36,8 @@ jobs:
 
       - run: npm run schedules:check
       - run: npm run alerts:check
+      - run: npm run check:adrs
+      - run: npm run adr:index:check
 
       - run: npm run tokens:check
 

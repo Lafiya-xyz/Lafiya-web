@@ -570,7 +570,7 @@ export function supabaseDeps(): RunDeps {
           }),
         ),
       emergencyCardAsOf: async (input) => {
-        // PHI is read only through lib/phi (ADR-0003). It is loaded lazily:
+        // PHI is read only through lib/phi (ADR-0012). It is loaded lazily:
         // its "@/" imports resolve under the Next/Vitest toolchain, not under
         // a bare `node lib/ops/cli.ts`, so other commands must not depend on it.
         const { getEmergencyEnvelopeAsOf } = await import("@/lib/phi");

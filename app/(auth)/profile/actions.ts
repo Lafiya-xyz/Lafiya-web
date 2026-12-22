@@ -351,7 +351,7 @@ export const regenerateCardId = defineMutation({
   idempotency: true,
   audit: () => ({}),
   outbox: {
-    skip: "No card-regeneration event is documented in the ADR-0002 catalog yet; add one before emitting from this mutation.",
+    skip: "No card-regeneration event is documented in the ADR-0011 catalog yet; add one before emitting from this mutation.",
   },
 
   write: { rpc: "regenerate_card_public_id", args: () => ({}) },

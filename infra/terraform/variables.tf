@@ -83,7 +83,7 @@ variable "dns_zone_name" {
 }
 
 variable "dns_short_link_domain" {
-  description = "Short-link host used by /r/<code> (see docs/adr-004-short-link-domain.md)."
+  description = "Short-link host used by /r/<code> (see docs/adr/0006-short-link-domain.md)."
   type        = string
   default     = "lafiya.link"
 }

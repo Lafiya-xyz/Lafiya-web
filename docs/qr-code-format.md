@@ -10,7 +10,7 @@ The QR code encodes a plain HTTPS URL — the public emergency page for a specif
 https://<host>/card/<capability>
 ```
 
-Where `<capability>` is a 256-bit, versioned, URL-safe token (see [ADR-003](adr-003-emergency-access-capabilities.md)). The QR code contains no health data, no PII, and no secrets — it is simply a link. Everything sensitive lives in the Supabase data layer, accessible only through the app's Row-Level Security policies.
+Where `<capability>` is a 256-bit, versioned, URL-safe token (see [ADR-003](adr/0003-emergency-access-capabilities.md)). The QR code contains no health data, no PII, and no secrets — it is simply a link. Everything sensitive lives in the Supabase data layer, accessible only through the app's Row-Level Security policies.
 
 ## Generation options
 

@@ -649,7 +649,7 @@ export function renderOfflineEnvelope(envelope, reason = null) {
 }
 
 // ---------------------------------------------------------------------------
-// Encryption at rest (issue #630, ADR-004).
+// Encryption at rest (issue #630, ADR-0007).
 //
 // Envelopes are stored AES-256-GCM encrypted under a key derived with
 // HKDF-SHA-256 from the secret segment of the card URL (the capability token

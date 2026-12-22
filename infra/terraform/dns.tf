@@ -44,7 +44,7 @@ resource "cloudflare_record" "dmarc" {
   ttl     = 1
 }
 
-# Short-link host for /r/<code> (docs/adr-004-short-link-domain.md).
+# Short-link host for /r/<code> (docs/adr/0006-short-link-domain.md).
 resource "cloudflare_record" "short_link" {
   zone_id = data.cloudflare_zone.public.id
   name    = var.dns_short_link_domain
