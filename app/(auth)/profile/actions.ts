@@ -1,8 +1,14 @@
 "use server";
 
+// mutation-exempt: partially migrated. upsertProfile and regenerateCardId use
+// defineMutation; the remaining actions in this file are tracked for migration
+// in follow-up issues under #1022.
+
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
+import { z } from "zod";
 
+import { needsStepUp, STEP_UP_REQUIRED } from "@/lib/auth/assurance";
 import { deleteAccountAndData } from "@/lib/account/deleteAccount";
 import { syncBlockingKeys } from "@/lib/account/duplicates";
 import {
@@ -35,7 +41,6 @@ import { createClient } from "@/lib/supabase/server";
 import type { ProfileRow } from "@/lib/supabase/types";
 import type { ConsentPurpose, DisclosurePolicy } from "@/lib/supabase/types";
 import { profileFormSchema } from "@/lib/validation/profile";
-import { formatZodError } from "@/lib/validation/zod";
 import {
   computeRevisionCommitment,
   DEFAULT_DISCLOSURE_POLICY,
@@ -45,6 +50,7 @@ import {
 import { serverEnv } from "@/lib/env-server";
 import { logError, logInfo } from "@/lib/logging/logger";
 import { getBaseUrl } from "@/lib/url/getBaseUrl";
+import { defineMutation } from "@/lib/mutations/define-mutation";
 import { withIdempotency } from "@/lib/idempotency/withIdempotency";
 
 export interface ProfileFormState {
@@ -325,50 +331,47 @@ function getEmergencyContacts(formData: FormData): unknown[] {
   }
 }
 
-export async function regenerateCardId(
-  _prevState: { error?: string; code?: typeof STEP_UP_REQUIRED } | undefined,
-  formData: FormData,
-): Promise<{ error?: string }> {
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
+type RegenerateCardResult = { error?: string };
 
-  if (!user) {
-    return { error: "You must be signed in." };
-  }
+/**
+ * Card regeneration, migrated to the mutation pipeline (issue #1022). The
+ * rotation, its audit row and the revalidation inputs all come from one RPC
+ * transaction.
+ */
+export const regenerateCardId = defineMutation({
+  name: "regenerateCardId",
+  // The current id is read before the rotation so the post-commit hook can
+  // revalidate the old public card page as well as the new one.
+  load: ({ actor }) => getProfileCardPublicId(actor.supabase, actor.user.id),
+  readInput: () => ({}),
+  schema: z.object({}),
 
-  return withIdempotency(
-    {
-      formData,
-      action: "regenerateCardId",
-      // The card_public_id written to the DB is generated server-side, so
-      // the only meaningful payload field is the user's intent (the form
-      // itself has no variable fields beyond the idempotency key).
-    },
-    async () => {
-      const current = await getProfileCardPublicId(supabase, user.id);
-      const newId = crypto.randomUUID();
+  // The card_public_id is generated server-side, so the form has no variable
+  // fields beyond the idempotency key.
+  idempotency: true,
+  audit: () => ({}),
+  outbox: {
+    skip: "No card-regeneration event is documented in the ADR-0002 catalog yet; add one before emitting from this mutation.",
+  },
 
-      const { error } = await supabase
-        .from("profiles")
-        .update({ card_public_id: newId })
-        .eq("user_id", user.id);
+  write: { rpc: "regenerate_card_public_id", args: () => ({}) },
 
-      if (error) {
-        logError("Failed to regenerate card id", error, {
-          route: "/profile (action: regenerateCardId)",
-        });
-        return { error: "Could not regenerate your QR code. Please try again." };
-      }
+  fail: ({ error }): RegenerateCardResult => ({ error }),
 
-      revalidatePath("/profile");
-      if (current) revalidatePath(`/card/${current}`);
-      revalidatePath(`/card/${newId}`);
-      return {};
-    },
-  );
-}
+  onError: ({ cause }): RegenerateCardResult => {
+    logError("Failed to regenerate card id", cause, {
+      route: "/profile (action: regenerateCardId)",
+    });
+    return { error: "Could not regenerate your QR code. Please try again." };
+  },
+
+  onCommitted: (data, { loaded: current }): RegenerateCardResult => {
+    revalidatePath("/profile");
+    if (current) revalidatePath(`/card/${current}`);
+    if (typeof data === "string") revalidatePath(`/card/${data}`);
+    return {};
+  },
+});
 
 /**
  * Issue #537: audit-trail entry for a Web NFC card-link write. Records only
@@ -480,20 +483,16 @@ function toFormDefaults(existing: ProfileRow | null) {
   };
 }
 
-export async function upsertProfile(
-  _prevState: ProfileFormState | undefined,
-  formData: FormData,
-): Promise<ProfileFormState> {
-  const supabase = await createClient();
-  const {
-    data: { user },
-  } = await supabase.auth.getUser();
-
-  if (!user) {
-    return { error: "You must be signed in." };
-  }
-
-  const existing = await getProfileForEdit(supabase, user.id);
+/**
+ * Profile save, migrated to the mutation pipeline (issue #1022).
+ *
+ * Stages: load the current row → stale-revision check → validate → commitment
+ * → one save_record_revision RPC (revision + audit row in one transaction) →
+ * best-effort duplicate-detection sync and revalidation.
+ */
+export const upsertProfile = defineMutation({
+  name: "upsertProfile",
+  load: ({ actor }) => getProfileForEdit(actor.supabase, actor.user.id),
 
   // Optimistic concurrency only applies to updating a row that already
   // exists — a brand-new profile (existing === null, e.g. right after
@@ -501,7 +500,9 @@ export async function upsertProfile(
   // renders the expectedUpdatedAt hidden input when a profile is passed in,
   // so requiring the token unconditionally here made every first-ever save
   // fail with "Missing concurrency token."
-  if (existing) {
+  authorize: ({ formData, loaded: existing }): ProfileFormState | null => {
+    if (!existing) return null;
+
     const expectedRevisionId = formData.get("expectedRevisionId")?.toString();
     if (
       typeof expectedRevisionId !== "string" ||
@@ -518,12 +519,11 @@ export async function upsertProfile(
           "This profile was updated elsewhere since you loaded this page. Reload and reapply your changes before saving.",
       };
     }
-  }
+    return null;
+  },
 
-  const defaults = toFormDefaults(existing);
-
-  const parsed = profileFormSchema.safeParse({
-    ...defaults,
+  readInput: ({ formData, loaded: existing }) => ({
+    ...toFormDefaults(existing),
     name: formData.get("name"),
     dateOfBirth: formData.get("dateOfBirth") || undefined,
     language: formData.get("language") || undefined,
@@ -534,95 +534,106 @@ export async function upsertProfile(
     medications: getTagList(formData, "medications"),
     chronicConditions: getTagList(formData, "chronicConditions"),
     emergencyContacts: getEmergencyContacts(formData),
-  });
+  }),
+  schema: profileFormSchema,
 
-  if (!parsed.success) {
-    return formatZodError(parsed.error);
-  }
+  idempotency: {
+    skip: "Saves are guarded by the expectedRevisionId concurrency token; a replayed save is rejected as STALE_REVISION.",
+  },
+  audit: () => ({}),
+  outbox: {
+    skip: "record_saved is written inside save_record_revision because it needs the new revision id.",
+  },
 
-  const emergencyData = normalizeEmergencyRecord({
-    name: parsed.data.name,
-    date_of_birth: parsed.data.dateOfBirth || null,
-    language: parsed.data.language || null,
-    photo_url: parsed.data.photoUrl || null,
-    blood_group: parsed.data.bloodGroup,
-    genotype: parsed.data.genotype,
-    allergies: parsed.data.allergies,
-    medications: parsed.data.medications,
-    chronic_conditions: parsed.data.chronicConditions,
-    emergency_contacts: parsed.data.emergencyContacts,
-  });
+  write: {
+    rpc: "save_record_revision",
+    args: async ({ actor, input, loaded: existing }) => {
+      const secret = await ensureRecordSecret(actor.user.id);
+      const emergencyData = normalizeEmergencyRecord({
+        name: input.name,
+        date_of_birth: input.dateOfBirth || null,
+        language: input.language || null,
+        photo_url: input.photoUrl || null,
+        blood_group: input.bloodGroup,
+        genotype: input.genotype,
+        allergies: input.allergies,
+        medications: input.medications,
+        chronic_conditions: input.chronicConditions,
+        emergency_contacts: input.emergencyContacts,
+      });
+      return {
+        p_expected_revision_id: existing?.current_revision_id ?? null,
+        p_emergency_data: emergencyData,
+        p_provenance: {},
+        p_disclosure_policy:
+          existing?.disclosure_policy ?? DEFAULT_DISCLOSURE_POLICY,
+        p_commitment: computeRevisionCommitment(emergencyData, secret),
+      };
+    },
+  },
 
-  let secret: string;
-  try {
-    secret = await ensureRecordSecret(user.id);
-  } catch (secretError) {
-    logError("Failed to ensure record secret", secretError, {
-      route: "/profile (action: upsertProfile)",
-    });
-    return {
-      code: "DATABASE",
-      error: "Your record could not be saved safely. Please try again.",
-    };
-  }
+  fail: ({ error, errors }): ProfileFormState => ({ error, errors }),
 
-  const commitment = computeRevisionCommitment(emergencyData, secret);
-  const disclosurePolicy =
-    existing?.disclosure_policy ?? DEFAULT_DISCLOSURE_POLICY;
-  const { error } = await supabase.rpc("save_record_revision", {
-    p_expected_revision_id: existing?.current_revision_id ?? null,
-    p_emergency_data: emergencyData,
-    p_provenance: {},
-    p_disclosure_policy: disclosurePolicy,
-    p_commitment: commitment,
-  });
-
-  if (error) {
-    if (error.message.includes("STALE_REVISION") || error.code === "40001") {
+  onError: ({ stage, code, message, cause }): ProfileFormState => {
+    if (stage === "prepare") {
+      logError("Failed to ensure record secret", cause, {
+        route: "/profile (action: upsertProfile)",
+      });
+      return {
+        code: "DATABASE",
+        error: "Your record could not be saved safely. Please try again.",
+      };
+    }
+    if (message?.includes("STALE_REVISION") || code === "40001") {
       return {
         code: "STALE_REVISION",
         error:
           "This record has a newer revision. Reload before merging your changes.",
       };
     }
-    logError("Failed to upsert profile in database", error, {
+    logError("Failed to upsert profile in database", cause, {
       route: "/profile (action: upsertProfile)",
     });
     return {
       code: "DATABASE",
       error: "Your record could not be saved. Please try again.",
     };
-  }
+  },
 
-  // Issue #628: refresh keyed duplicate-detection blocking keys. Best effort:
-  // a failure must never block saving emergency information.
-  if (serverEnv.ACCOUNT_LINKAGE_HMAC_SECRET) {
-    try {
-      await syncBlockingKeys(
-        createAdminClient(),
-        serverEnv.ACCOUNT_LINKAGE_HMAC_SECRET,
-        user.id,
-        {
-          phone: user.phone,
-          name: parsed.data.name,
-          dateOfBirth: parsed.data.dateOfBirth || null,
-        },
-      );
-    } catch (keyError) {
-      logError("Failed to sync duplicate-detection keys", keyError, {
-        route: "/profile (action: upsertProfile)",
-      });
+  onCommitted: async (_data, { actor, input }): Promise<ProfileFormState> => {
+    // Issue #628: refresh keyed duplicate-detection blocking keys. Best effort:
+    // a failure must never block saving emergency information.
+    if (serverEnv.ACCOUNT_LINKAGE_HMAC_SECRET) {
+      try {
+        await syncBlockingKeys(
+          createAdminClient(),
+          serverEnv.ACCOUNT_LINKAGE_HMAC_SECRET,
+          actor.user.id,
+          {
+            phone: actor.user.phone,
+            name: input.name,
+            dateOfBirth: input.dateOfBirth || null,
+          },
+        );
+      } catch (keyError) {
+        logError("Failed to sync duplicate-detection keys", keyError, {
+          route: "/profile (action: upsertProfile)",
+        });
+      }
     }
-  }
 
-  const updatedCardPublicId = await getProfileCardPublicId(supabase, user.id);
+    const updatedCardPublicId = await getProfileCardPublicId(
+      actor.supabase,
+      actor.user.id,
+    );
 
-  revalidatePath("/profile");
-  if (updatedCardPublicId) {
-    revalidatePath(`/card/${updatedCardPublicId}`);
-  }
-  return { success: true };
-}
+    revalidatePath("/profile");
+    if (updatedCardPublicId) {
+      revalidatePath(`/card/${updatedCardPublicId}`);
+    }
+    return { success: true };
+  },
+});
 
 export async function deleteAccount(
   _prevState: ProfileFormState | undefined,
@@ -803,6 +814,3 @@ export async function repairProfileSecret(): Promise<RepairSecretResult> {
   revalidatePath("/profile");
   return { status: "repaired" };
 }
-</｜｜DSML｜｜ parameter>
-</｜｜DSML｜｜ invoke>
-</｜｜DSML｜｜ calls>
