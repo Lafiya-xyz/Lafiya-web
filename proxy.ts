@@ -173,6 +173,13 @@ export async function proxy(request: NextRequest) {
     }
   }
 
+  if (isProtected) {
+    // Issue #1047: authenticated profile documents and RSC payloads must never
+    // be stored in the HTTP cache or restored from the back/forward cache, so
+    // Back after sign-out cannot re-display PHI from a shared device.
+    response.headers.set("Cache-Control", "private, no-store, max-age=0");
+  }
+
   return response;
 }
 
