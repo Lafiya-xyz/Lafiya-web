@@ -34,6 +34,9 @@
     "test:integration": "vitest run -c vitest.integration.config.ts",
     "test:integration:flake": "node scripts/check-integration-flake.mjs",
     "test:e2e": "playwright test",
+    "mutation": "stryker run",
+    "mutation:incremental": "stryker run --incremental",
+    "mutation:ratchet": "node scripts/mutation-ratchet.mjs",
     "test:soak": "vitest run -c vitest.soak.config.ts",
     "quarantine:check": "node scripts/check-quarantine.mjs",
     "storybook": "storybook dev -p 6006",
@@ -105,6 +108,8 @@
   "devDependencies": {
     "@axe-core/playwright": "^4.13.0",
     "@playwright/test": "^1.63.0",
+    "@stryker-mutator/core": "^8.7.1",
+    "@stryker-mutator/vitest-runner": "^8.7.1",
     "@tailwindcss/postcss": "^4",
     "@testing-library/jest-dom": "^7.0.1",
     "@testing-library/react": "^16.3.3",
