@@ -20,6 +20,10 @@ import {
   PIN_GATEABLE_FIELDS,
 } from "@/lib/emergency/card-pin";
 import {
+  getStaticFallbackStore,
+  writeStaticTombstone,
+} from "@/lib/emergency/static-fallback";
+import {
   buildProfileExportBundle,
   getProfileCardPublicId,
   getProfileForEdit,
@@ -178,6 +182,37 @@ export async function revokeEmergencyCapability(
       route: "/profile (action: revokeEmergencyCapability)",
     });
     return { error: "Could not revoke this share. Please try again." };
+  }
+
+  // Issue #1024: the backup copy must never serve a revoked capability. Its
+  // tombstone is keyed by digest, so it is written here without the raw token.
+  // If it fails, report it so the user retries; revoke is idempotent.
+  const fallbackStore = getStaticFallbackStore();
+  if (fallbackStore) {
+    try {
+      const { data: capability, error: lookupError } = await createAdminClient()
+        .from("emergency_capabilities")
+        .select("token_digest")
+        .eq("id", capabilityId)
+        .eq("user_id", user.id)
+        .maybeSingle();
+      if (lookupError || !capability) {
+        throw new Error("CAPABILITY_LOOKUP_FAILED");
+      }
+      await writeStaticTombstone(
+        fallbackStore,
+        capability.token_digest,
+        new Date().toISOString(),
+      );
+    } catch (tombstoneError) {
+      logError("Failed to write emergency backup-copy tombstone", tombstoneError, {
+        route: "/profile (action: revokeEmergencyCapability)",
+      });
+      return {
+        error:
+          "Revoked on the live card, but the backup copy could not be updated. Please try again.",
+      };
+    }
   }
 
   revalidatePath("/profile");
