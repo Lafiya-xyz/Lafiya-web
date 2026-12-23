@@ -2,6 +2,7 @@ import { NextResponse } from "next/server";
 
 import { serverEnv } from "@/lib/env-server";
 import { leasedRunner } from "@/lib/jobs/lease";
+import { logError } from "@/lib/logging/logger";
 import { getRuntimeConfig } from "@/lib/runtime-config";
 import { verifyBearer } from "@/lib/security/bearer";
 import { PayoutIndexer } from "@/lib/stellar/payout-indexer/indexer";
@@ -10,7 +11,6 @@ import {
   SorobanAttestationSource,
 } from "@/lib/stellar/payout-indexer/sources";
 import { SupabasePayoutIndexerStore } from "@/lib/stellar/payout-indexer/store";
-import { enqueueIndexerBatch } from "@/lib/queue/pgmq";
 
 export const runtime = "nodejs";
 export const dynamic = "force-dynamic";
@@ -81,38 +81,30 @@ export async function POST(request: Request) {
     ),
     config.startLedger,
     serverEnv.PAYOUT_INDEXER_START_PAYMENT_CURSOR,
-    undefined,
     leasedRunner,
   );
-}
 
-/**
- * Cron entrypoint. Enqueues a durable indexer batch onto the pgmq
- * `indexer_batches` queue instead of running the indexer inline, so long
- * catch-up runs are not bound by the serverless function timeout. The batch
- * is keyed by a deterministic event ID so repeated cron ticks are idempotent.
- */
-export async function POST(request: Request) {
-  const config = configured();
-  if (!config) {
+  // The single documented execution path (ADR-007): run one leased,
+  // idempotent indexing pass inline. Cursors advance only after their page
+  // has been applied, so a crash or a scheduler retry replays the page
+  // harmlessly instead of skipping a ledger range.
+  try {
+    const summary = await indexer.runOnce();
+    // Pick JSON-safe fields explicitly: the full summary carries bigint
+    // ledger checkpoints, which JSON.stringify cannot serialize.
+    return NextResponse.json({
+      attestations: summary.attestations,
+      payments: summary.payments,
+      attestationCursor: summary.attestationCursor,
+      paymentCursor: summary.paymentCursor,
+      conflictCount: summary.conflictCount,
+    });
+  } catch (error) {
+    logError("Payout indexer run failed", error);
     return NextResponse.json(
-      { error: "Payout indexer is not configured" },
-      { status: 503 },
+      { error: "Payout indexer run failed" },
+      { status: 500 },
     );
   }
-  if (request.headers.get("authorization") !== `Bearer ${config.cronSecret}`) {
-    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
-  }
-
-  const indexer = buildIndexer(config);
-  const checkpoint = await indexer.getCheckpoint();
-  const eventId = `indexer_batch:${checkpoint.ledger}:${checkpoint.paymentCursor ?? ""}`;
-
-  const enqueued = await enqueueIndexerBatch({
-    eventId,
-    startLedger: checkpoint.ledger,
-    paymentCursor: checkpoint.paymentCursor,
-  });
-
-  return NextResponse.json({ enqueued, eventId });
 }
+

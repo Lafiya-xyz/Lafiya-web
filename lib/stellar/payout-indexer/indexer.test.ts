@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 
-import { PayoutIndexer } from "./indexer";
+import { PayoutIndexer, maxLedger, streamsToProcess } from "./indexer";
 import type { LedgerCheckpoint } from "./ledger-awareness";
 import type {
   AttestationEvent,
@@ -127,14 +127,18 @@ class MemoryStore implements PayoutIndexerStore {
 }
 
 class StaticAttestations implements AttestationSource {
+  reads = 0;
   constructor(private readonly page: EventPage<AttestationEvent>) {}
   async read() {
+    this.reads += 1;
     return this.page;
   }
 }
 class StaticPayouts implements PayoutSource {
+  reads = 0;
   constructor(private readonly page: EventPage<PayoutEvent>) {}
   async read() {
+    this.reads += 1;
     return this.page;
   }
 }
@@ -270,4 +274,75 @@ describe("PayoutIndexer", () => {
       payoutTxHash: "payout-tx",
     });
   });
+  it("processes a payments-only run without reading or moving the attestation cursor", async () => {
+    const store = new MemoryStore();
+    store.cursors.set("attestations", "att-before");
+    const attestationSource = new StaticAttestations({
+      events: [attestation],
+      cursor: "att-cursor",
+    });
+    const payoutSource = new StaticPayouts({
+      events: [payout],
+      cursor: "pay-cursor",
+    });
+    const runner = new PayoutIndexer(
+      store,
+      attestationSource,
+      payoutSource,
+      1,
+    );
+
+    const summary = await runner.runOnce("payments");
+
+    expect(summary.payments).toBe(1);
+    expect(summary.attestations).toBe(0);
+    expect(attestationSource.reads).toBe(0);
+    expect(store.cursors.get("attestations")).toBe("att-before");
+    expect(store.cursors.get("payments")).toBe("pay-cursor");
+    expect(summary.attestationCursor).toBe("att-before");
+  });
+
+  it("processes an attestations-only run without reading or moving the payment cursor", async () => {
+    const store = new MemoryStore();
+    store.cursors.set("payments", "pay-before");
+    const attestationSource = new StaticAttestations({
+      events: [attestation],
+      cursor: "att-cursor",
+    });
+    const payoutSource = new StaticPayouts({
+      events: [payout],
+      cursor: "pay-cursor",
+    });
+    const runner = new PayoutIndexer(
+      store,
+      attestationSource,
+      payoutSource,
+      1,
+    );
+
+    const summary = await runner.runOnce("attestations");
+
+    expect(summary.attestations).toBe(1);
+    expect(summary.payments).toBe(0);
+    expect(payoutSource.reads).toBe(0);
+    expect(store.cursors.get("payments")).toBe("pay-before");
+    expect(store.cursors.get("attestations")).toBe("att-cursor");
+    expect(summary.paymentCursor).toBe("pay-before");
+  });
+
+  it("keeps ledger maxima in bigint beyond Number.MAX_SAFE_INTEGER", () => {
+    const beyondSafe = BigInt(Number.MAX_SAFE_INTEGER) + BigInt(2);
+    // The old Number() round-trip rounded this checkpoint down; the bigint
+    // maximum must preserve it exactly and still advance past it.
+    expect(maxLedger(beyondSafe, 100)).toBe(beyondSafe);
+    expect(maxLedger(BigInt(100), 105)).toBe(BigInt(105));
+    expect(maxLedger(BigInt(105), 100)).toBe(BigInt(105));
+  });
+
+  it("selects exactly the streams a run may touch", () => {
+    expect(streamsToProcess()).toEqual(["payments", "attestations"]);
+    expect(streamsToProcess("payments")).toEqual(["payments"]);
+    expect(streamsToProcess("attestations")).toEqual(["attestations"]);
+  });
+
 });

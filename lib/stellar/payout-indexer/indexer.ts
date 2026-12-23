@@ -6,43 +6,50 @@ import type {
   PayoutIndexerStore,
   PayoutIndexerSummary,
   PayoutSource,
+  StreamName,
 } from "./types";
 
 /**
- * Durable queue abstraction used to move background work off the cron-triggered
- * HTTP route and onto Supabase Queues (pgmq). Handlers are idempotent, keyed by
- * the event ID, so at-least-once delivery is safe.
+ * Streams a run processes, in apply order. Payments go first (they are
+ * typically earlier in the flow). A single-kind run processes only that
+ * kind, so it can never read or move the other stream's cursor.
  */
-export interface IndexerQueue {
-  /** Enqueue a batch of work. Returns the pgmq message ID. */
-  enqueue(queue: string, payload: Record<string, unknown>): Promise<number>;
-  /** Read a message with a visibility timeout (seconds). */
-  read<T>(queue: string, visibilityTimeoutSeconds: number): Promise<IndexerQueueMessage<T> | null>;
-  /** Archive a successfully processed message. */
-  archive(queue: string, messageId: number): Promise<void>;
-  /** Extend the visibility timeout for a message still being processed. */
-  setVisibilityTimeout(queue: string, messageId: number, seconds: number): Promise<void>;
-  /** Move a poison message to the dead-letter queue after N attempts. */
-  deadLetter(queue: string, messageId: number, reason: string): Promise<void>;
+export function streamsToProcess(kind?: StreamName): StreamName[] {
+  return kind ? [kind] : ["payments", "attestations"];
 }
 
-export interface IndexerQueueMessage<T> {
-  messageId: number;
-  readCount: number;
-  payload: T;
+/**
+ * Ledger maximum in `bigint` end to end. Routing through `Number()` would
+ * silently round checkpoints beyond `Number.MAX_SAFE_INTEGER`.
+ */
+export function maxLedger(current: bigint, ledger: number): bigint {
+  const candidate = BigInt(ledger);
+  return candidate > current ? candidate : current;
 }
 
-export interface IndexerBatchPayload {
-  /** Stable event ID used for idempotency. */
-  eventId: string;
-  kind: "attestations" | "payments";
+type StreamResult = {
+  applied: number;
   cursor: string;
-  startLedger: number;
-}
+  conflictCount: number;
+};
 
-const MAX_ATTEMPTS = 5;
-const VISIBILITY_TIMEOUT_SECONDS = 60;
-
+/**
+ * Payout indexer: one documented execution path (ADR-007).
+ *
+ * The scheduler invokes `POST /api/internal/payout-indexer`, which runs one
+ * leased pass here. There is deliberately no queue path: the earlier
+ * half-wired pgmq consumer archived freshly enqueued batches unread
+ * (`checkpoint === cursor` is true exactly when a batch has not run), and
+ * no queue client, consumer entry point, or dead-letter destination exists
+ * in this repo to wire it to.
+ *
+ * At-least-once safety does not need the queue: a stream's cursor is saved
+ * only after every event in its fetched page has been applied, so a crash
+ * between applying events and saving the cursor replays the whole page on
+ * the next invocation, and the idempotent apply functions make that replay
+ * change nothing. "Processed" therefore means the stored cursor has
+ * advanced past the page — never that it merely equals a batch's start.
+ */
 export class PayoutIndexer {
   constructor(
     private readonly store: PayoutIndexerStore,
@@ -50,216 +57,67 @@ export class PayoutIndexer {
     private readonly payouts: PayoutSource,
     private readonly startLedger: number,
     private readonly startPaymentCursor = "0",
-    private readonly queue?: IndexerQueue,
     private readonly runLeased: LeaseRunner = unleasedRunner,
   ) {}
 
   /**
-   * Enqueue a single indexing batch instead of running the indexer inline.
-   * The cron route calls this so long catch-up runs are not bound by the
-   * serverless function timeout.
-   */
-  async enqueueBatch(kind: "attestations" | "payments", cursor: string): Promise<number> {
-    if (!this.queue) {
-      throw new Error("IndexerQueue is required to enqueue batches");
-    }
-
-    const payload: IndexerBatchPayload = {
-      eventId: `${kind}:${cursor}`,
-      kind,
-      cursor,
-      startLedger: this.startLedger,
-    };
-
-    return this.queue.enqueue("indexer_batches", payload as unknown as Record<string, unknown>);
-  }
-
-  /**
-   * Consume a single batch from the durable queue with a visibility timeout.
-   * Idempotent: re-delivered messages are keyed by eventId and skipped if the
-   * checkpoint already advanced past the batch cursor.
-   */
-  async consumeBatch(): Promise<PayoutIndexerSummary | null> {
-    if (!this.queue) {
-      throw new Error("IndexerQueue is required to consume batches");
-    }
-
-    const message = await this.queue.read<IndexerBatchPayload>(
-      "indexer_batches",
-      VISIBILITY_TIMEOUT_SECONDS,
-    );
-
-    if (!message) {
-      return null;
-    }
-
-    const { eventId, kind, cursor } = message.payload;
-
-    try {
-      // Idempotency guard: if the checkpoint already advanced past this cursor,
-      // the batch was processed by a previous delivery. Archive and move on.
-      const checkpoint = await this.store.getCursor(kind);
-      if (checkpoint === cursor) {
-        logInfo("Indexer batch already processed; skipping", { eventId, kind, cursor });
-        await this.queue.archive("indexer_batches", message.messageId);
-        return null;
-      }
-
-      const summary = await this.runOnce();
-
-      await this.queue.archive("indexer_batches", message.messageId);
-      return summary;
-    } catch (error) {
-      logError("Indexer batch processing failed", error);
-
-      if (message.readCount >= MAX_ATTEMPTS) {
-        await this.queue.deadLetter(
-          "indexer_batches",
-          message.messageId,
-          error instanceof Error ? error.message : "unknown error",
-        );
-        return null;
-      }
-
-      // Extend the visibility timeout so the message is retried later.
-      await this.queue.setVisibilityTimeout(
-        "indexer_batches",
-        message.messageId,
-        VISIBILITY_TIMEOUT_SECONDS,
-      );
-      throw error;
-    }
-  }
-
-  /**
    * Run one indexing pass while holding the `payout-indexer` lease (Issue
-   * #694), so concurrent invocations never process the same window.
+   * #694), so concurrent invocations never process the same window. With
+   * no `kind`, both streams run (payments first); with a `kind`, only that
+   * stream is read and only its cursor can move.
    */
-  runOnce(): Promise<PayoutIndexerSummary> {
-    return this.runLeased("payout-indexer", () => this.runOnceUnleased());
+  runOnce(kind?: StreamName): Promise<PayoutIndexerSummary> {
+    return this.runLeased("payout-indexer", () =>
+      this.runOnceUnleased(kind),
+    );
   }
 
-  private async runOnceUnleased(): Promise<PayoutIndexerSummary> {
+  private async runOnceUnleased(
+    kind?: StreamName,
+  ): Promise<PayoutIndexerSummary> {
     try {
-      // Read both checkpoints before processing to enable reorg detection
-      const [attestationCheckpoint, paymentCheckpoint, attestationCursor, paymentCursor] =
-        await Promise.all([
-          this.store.getLedgerCheckpoint("attestations"),
-          this.store.getLedgerCheckpoint("payments"),
-          this.store.getCursor("attestations"),
-          this.store.getCursor("payments"),
-        ]);
-
-      // Fetch both pages in parallel
-      const [attestationPage, paymentPage] = await Promise.all([
-        this.attestations.read(attestationCursor, this.startLedger),
-        this.payouts.read(paymentCursor, this.startPaymentCursor),
+      // Read both checkpoints/cursors before processing to enable reorg
+      // detection and to report the untouched stream as-is on kind runs.
+      const [
+        attestationCheckpoint,
+        paymentCheckpoint,
+        attestationCursor,
+        paymentCursor,
+      ] = await Promise.all([
+        this.store.getLedgerCheckpoint("attestations"),
+        this.store.getLedgerCheckpoint("payments"),
+        this.store.getCursor("attestations"),
+        this.store.getCursor("payments"),
       ]);
 
-      // Apply payment events first (they're typically earlier in the flow)
-      let paymentConflictCount = 0;
-      let maxPaymentLedger = paymentCheckpoint?.ledgerNumber ?? BigInt(0);
-
-      for (const event of paymentPage.events) {
-        const result = await this.store.applyPayout(event);
-
-        if (result.reorgDetected) {
-          logWarn("Payout event: reorg or provider disagreement detected", {
-            recordHash: event.recordHash,
-            transactionHash: event.transactionHash,
-            pagingToken: event.pagingToken,
-          });
-          paymentConflictCount++;
-        }
-
-        if (result.conflictLogged) {
-          paymentConflictCount++;
-        }
-
-        logInfo("CHW payout event processed", {
-          recordHash: event.recordHash,
-          transactionHash: event.transactionHash,
-          pagingToken: event.pagingToken,
-          decision: result.decision,
-          evidenceRecorded: result.evidenceRecorded,
-          reorgDetected: result.reorgDetected,
-        });
-
-        // Track max ledger for checkpoint (Horizon may not provide ledger_number)
-        if (event.ledger) {
-          maxPaymentLedger = BigInt(Math.max(Number(maxPaymentLedger), event.ledger));
-        }
-      }
-
-      // Update payment checkpoint if events were processed
-      if (paymentPage.events.length > 0) {
-        const lastEvent = paymentPage.events[paymentPage.events.length - 1];
-        await this.store.updateLedgerCheckpoint(
-          "payments",
-          maxPaymentLedger,
-          paymentPage.cursor,
-          lastEvent.transactionHash,
+      const results = new Map<StreamName, StreamResult>();
+      for (const stream of streamsToProcess(kind)) {
+        results.set(
+          stream,
+          stream === "payments"
+            ? await this.runPayments(paymentCursor, paymentCheckpoint)
+            : await this.runAttestations(
+                attestationCursor,
+                attestationCheckpoint,
+              ),
         );
       }
 
-      // Save legacy cursor for backwards compatibility
-      await this.store.saveCursor("payments", paymentPage.cursor);
-
-      // Apply attestation events
-      let attestationConflictCount = 0;
-      let maxAttestationLedger = attestationCheckpoint?.ledgerNumber ?? BigInt(0);
-
-      for (const event of attestationPage.events) {
-        const result = await this.store.applyAttestation(event);
-
-        if (result.reorgDetected) {
-          logWarn("Attestation event: reorg detected", {
-            recordHash: event.recordHash,
-            transactionHash: event.transactionHash,
-            ledger: event.ledger,
-          });
-          attestationConflictCount++;
-        }
-
-        if (result.conflictLogged) {
-          attestationConflictCount++;
-        }
-
-        logInfo("CHW attestation event processed", {
-          recordHash: event.recordHash,
-          transactionHash: event.transactionHash,
-          ledger: event.ledger,
-          decision: result.decision,
-          evidenceRecorded: result.evidenceRecorded,
-          reorgDetected: result.reorgDetected,
-        });
-
-        maxAttestationLedger = BigInt(Math.max(Number(maxAttestationLedger), event.ledger));
-      }
-
-      // Update attestation checkpoint if events were processed
-      if (attestationPage.events.length > 0) {
-        const lastEvent = attestationPage.events[attestationPage.events.length - 1];
-        await this.store.updateLedgerCheckpoint(
-          "attestations",
-          maxAttestationLedger,
-          attestationPage.cursor,
-          lastEvent.transactionHash,
-        );
-      }
-
-      // Save legacy cursor for backwards compatibility
-      await this.store.saveCursor("attestations", attestationPage.cursor);
+      const paymentResult = results.get("payments");
+      const attestationResult = results.get("attestations");
 
       // Fetch unresolved conflicts for summary
       const unresolved = await this.store.getConflictingRecords();
-      const totalConflicts = paymentConflictCount + attestationConflictCount;
+      const totalConflicts =
+        (paymentResult?.conflictCount ?? 0) +
+        (attestationResult?.conflictCount ?? 0);
 
       const summary = {
-        attestations: attestationPage.events.length,
-        payments: paymentPage.events.length,
-        attestationCursor: attestationPage.cursor,
-        paymentCursor: paymentPage.cursor,
+        attestations: attestationResult?.applied ?? 0,
+        payments: paymentResult?.applied ?? 0,
+        attestationCursor:
+          attestationResult?.cursor ?? attestationCursor ?? "",
+        paymentCursor: paymentResult?.cursor ?? paymentCursor ?? "",
         attestationCheckpoint: attestationCheckpoint,
         paymentCheckpoint: paymentCheckpoint,
         conflictCount: totalConflicts,
@@ -276,5 +134,126 @@ export class PayoutIndexer {
       logError("CHW payout indexer run failed", error);
       throw error;
     }
+  }
+
+  private async runPayments(
+    cursor: string | null,
+    checkpoint: PayoutIndexerSummary["paymentCheckpoint"],
+  ): Promise<StreamResult> {
+    const page = await this.payouts.read(cursor, this.startPaymentCursor);
+
+    let conflictCount = 0;
+    let maxPaymentLedger = checkpoint?.ledgerNumber ?? BigInt(0);
+
+    for (const event of page.events) {
+      const result = await this.store.applyPayout(event);
+
+      if (result.reorgDetected) {
+        logWarn("Payout event: reorg or provider disagreement detected", {
+          recordHash: event.recordHash,
+          transactionHash: event.transactionHash,
+          pagingToken: event.pagingToken,
+        });
+        conflictCount++;
+      }
+
+      if (result.conflictLogged) {
+        conflictCount++;
+      }
+
+      logInfo("CHW payout event processed", {
+        recordHash: event.recordHash,
+        transactionHash: event.transactionHash,
+        pagingToken: event.pagingToken,
+        decision: result.decision,
+        evidenceRecorded: result.evidenceRecorded,
+        reorgDetected: result.reorgDetected,
+      });
+
+      // Track max ledger for checkpoint (Horizon may not provide ledger_number)
+      if (event.ledger) {
+        maxPaymentLedger = maxLedger(maxPaymentLedger, event.ledger);
+      }
+    }
+
+    // Update payment checkpoint if events were processed
+    if (page.events.length > 0) {
+      const lastEvent = page.events[page.events.length - 1];
+      await this.store.updateLedgerCheckpoint(
+        "payments",
+        maxPaymentLedger,
+        page.cursor,
+        lastEvent.transactionHash,
+      );
+    }
+
+    // Advance the cursor only after the whole page applied; a crash above
+    // leaves the old cursor in place and the page is replayed.
+    await this.store.saveCursor("payments", page.cursor);
+
+    return {
+      applied: page.events.length,
+      cursor: page.cursor,
+      conflictCount,
+    };
+  }
+
+  private async runAttestations(
+    cursor: string | null,
+    checkpoint: PayoutIndexerSummary["attestationCheckpoint"],
+  ): Promise<StreamResult> {
+    const page = await this.attestations.read(cursor, this.startLedger);
+
+    let conflictCount = 0;
+    let maxAttestationLedger = checkpoint?.ledgerNumber ?? BigInt(0);
+
+    for (const event of page.events) {
+      const result = await this.store.applyAttestation(event);
+
+      if (result.reorgDetected) {
+        logWarn("Attestation event: reorg detected", {
+          recordHash: event.recordHash,
+          transactionHash: event.transactionHash,
+          ledger: event.ledger,
+        });
+        conflictCount++;
+      }
+
+      if (result.conflictLogged) {
+        conflictCount++;
+      }
+
+      logInfo("CHW attestation event processed", {
+        recordHash: event.recordHash,
+        transactionHash: event.transactionHash,
+        ledger: event.ledger,
+        decision: result.decision,
+        evidenceRecorded: result.evidenceRecorded,
+        reorgDetected: result.reorgDetected,
+      });
+
+      maxAttestationLedger = maxLedger(maxAttestationLedger, event.ledger);
+    }
+
+    // Update attestation checkpoint if events were processed
+    if (page.events.length > 0) {
+      const lastEvent = page.events[page.events.length - 1];
+      await this.store.updateLedgerCheckpoint(
+        "attestations",
+        maxAttestationLedger,
+        page.cursor,
+        lastEvent.transactionHash,
+      );
+    }
+
+    // Advance the cursor only after the whole page applied; a crash above
+    // leaves the old cursor in place and the page is replayed.
+    await this.store.saveCursor("attestations", page.cursor);
+
+    return {
+      applied: page.events.length,
+      cursor: page.cursor,
+      conflictCount,
+    };
   }
 }

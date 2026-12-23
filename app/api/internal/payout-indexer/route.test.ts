@@ -159,6 +159,23 @@ describe("POST /api/internal/payout-indexer", () => {
     });
   });
 
+  it("returns 500 without leaking internals when the indexer run fails", async () => {
+    mocks.getRuntimeConfig.mockReturnValue(enabledConfig());
+    mocks.runOnce.mockRejectedValue(new Error("rpc exploded: secret detail"));
+
+    const response = await POST(
+      new Request("http://localhost/api/internal/payout-indexer", {
+        method: "POST",
+        headers: { authorization: "Bearer test-cron-secret" },
+      }),
+    );
+
+    expect(response.status).toBe(500);
+    expect(await response.json()).toEqual({
+      error: "Payout indexer run failed",
+    });
+  });
+
   describe("secret rotation (#518)", () => {
     function call(authorization?: string) {
       return POST(

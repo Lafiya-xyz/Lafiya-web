@@ -78,6 +78,20 @@ The SQL reconciliation functions are `security definer`, have a locked
 `search_path`, and are executable only by `service_role`. No client RLS write
 policy is added.
 
+## Execution path
+
+There is exactly one execution path (see
+[ADR-007](./adr-007-payout-indexer-execution-path.md)): the scheduler
+invokes `POST /api/internal/payout-indexer`, which authenticates with the
+constant-time bearer check and runs one leased, idempotent indexing pass
+inline. There is no queue consumer. A stream's cursor advances only after
+every event in its fetched page has been applied, so a crash or a
+scheduler retry replays the page harmlessly; a failed run returns HTTP
+500 and is logged, and the next scheduled invocation retries from the
+unchanged cursor. A run may be scoped to a single stream
+(`runOnce("payments")` / `runOnce("attestations")`); a scoped run never
+reads or moves the other stream's cursor.
+
 ## Deployment and backfill
 
 Invoke `POST /api/internal/payout-indexer` from the existing scheduler with:
