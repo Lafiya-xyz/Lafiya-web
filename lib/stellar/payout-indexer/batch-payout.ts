@@ -46,6 +46,13 @@ import {
   type Transaction,
 } from "@stellar/stellar-sdk";
 
+import {
+  buildPayoutOperation,
+  planPathPayment,
+  type PathQuote,
+  type PayoutAssetPreference,
+} from "./path-payment";
+
 export const DEFAULT_MAX_OPERATIONS_PER_TRANSACTION = 100;
 export const MAX_ALLOWED_OPERATIONS_PER_TRANSACTION = 100;
 
