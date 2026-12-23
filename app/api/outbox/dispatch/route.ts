@@ -9,7 +9,8 @@
  * `OUTBOX_DISPATCH_SECRET` environment variable so the endpoint cannot be
  * triggered by arbitrary callers.
  *
- * Returns: { dispatched: number, lagMs: number | null, pendingCount: number }
+ * Returns: DispatchCycleResult counts (claimed/dispatched/retried/dead/
+ * held/ackFailed/durationMs) plus { lagMs, pendingCount, deadCount }.
  */
 
 import { NextResponse } from "next/server";
@@ -38,11 +39,11 @@ export async function POST(request: Request): Promise<NextResponse> {
   }
 
   try {
-    const dispatched = await runDispatchCycle();
+    const result = await runDispatchCycle();
     const lag = await getOutboxLag();
     await recordJobSuccess(OUTBOX_DISPATCH_JOB.id);
     return NextResponse.json({
-      dispatched,
+      ...result,
       ...lag,
       // Surface the scheduled jobs this dispatch cycle is responsible for so
       // operators can confirm the AsyncAPI catalog job (#971) is wired up.

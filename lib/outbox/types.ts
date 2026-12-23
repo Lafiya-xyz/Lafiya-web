@@ -16,6 +16,12 @@ export interface OutboxRow {
   created_at: string;
   dispatched_at: string | null;
   attempts: number;
+  /** Set when the row is dead-lettered (issue #1153); null while pending. */
+  dead_at?: string | null;
+  /** Machine-readable dead-letter reason code; never contains payload. */
+  dead_reason?: string | null;
+  /** Earliest time the row may be claimed again (retry backoff / hold). */
+  next_attempt_at?: string | null;
 }
 
 /**
