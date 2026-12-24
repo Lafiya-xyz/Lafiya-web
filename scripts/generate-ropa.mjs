@@ -29,6 +29,10 @@ import { fileURLToPath } from 'node:url';
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const repoRoot = resolve(__dirname, '..');
 const outputPath = resolve(repoRoot, 'docs/compliance/ropa.md');
+// Processor/recipient register (issue #1049). The patient-facing data map in
+// lib/privacy/data-map.ts reads the same file, so the two cannot diverge.
+const registerPath = resolve(repoRoot, 'lib/privacy/processing-register.json');
+const localesPath = resolve(repoRoot, 'lib/i18n/locales.ts');
 
 const ANNOTATION_KEYS = ['purpose', 'basis', 'retention', 'recipients'];
 
@@ -153,7 +157,51 @@ function formatRecipients(recipients) {
   return String(recipients);
 }
 
-function renderRopa(tables) {
+function readUiLocales() {
+  const source = readFileSync(localesPath, 'utf8');
+  const match = source.match(/export const UI_LOCALES = \[([^\]]*)\]/);
+  if (!match) throw new Error(`Could not find UI_LOCALES in ${localesPath}`);
+  return [...match[1].matchAll(/"([^"]+)"/g)].map((m) => m[1]);
+}
+
+function loadProcessors() {
+  return JSON.parse(readFileSync(registerPath, 'utf8')).processors;
+}
+
+function validateProcessors(processors, locales) {
+  const problems = [];
+  const seen = new Set();
+  for (const processor of processors) {
+    if (seen.has(processor.id)) problems.push(`duplicate processor id "${processor.id}"`);
+    seen.add(processor.id);
+    for (const locale of locales) {
+      if (!processor.plain?.[locale]?.trim()) {
+        problems.push(`processor "${processor.id}" has no plain-language purpose for ${locale}`);
+      }
+    }
+  }
+  return problems;
+}
+
+function renderProcessors(processors) {
+  const lines = [];
+  lines.push('## Processors and recipients');
+  lines.push('');
+  lines.push('Source: `lib/privacy/processing-register.json`. The patient-facing data map at');
+  lines.push('`/profile/privacy/data-map` is generated from the same entries.');
+  lines.push('');
+  lines.push('| Processor or recipient | Kind | Data categories | Purpose | Legal basis | Retention | Patient setting |');
+  lines.push('| --- | --- | --- | --- | --- | --- | --- |');
+  for (const p of processors) {
+    lines.push(
+      `| ${p.recipient} | ${p.kind} | ${p.categories.join(', ')} | ${p.purpose} | ${p.basis} | ${p.retention} | ${p.settings_href} |`,
+    );
+  }
+  lines.push('');
+  return lines;
+}
+
+function renderRopa(tables, processors) {
   const lines = [];
   lines.push('# Record of Processing Activities (RoPA)');
   lines.push('');
@@ -196,6 +244,8 @@ function renderRopa(tables) {
     for (const table of otherTables) renderTable(table);
   }
 
+  lines.push(...renderProcessors(processors));
+
   return lines.join('\n');
 }
 
@@ -203,8 +253,15 @@ function main() {
   const check = process.argv.includes('--check');
   const raw = runPsql(QUERY);
   const tables = groupTables(collectRows(raw));
+  const processors = loadProcessors();
 
   const problems = findUnannotatedPhiColumns(tables);
+  const registerProblems = validateProcessors(processors, readUiLocales());
+  if (registerProblems.length) {
+    console.error('Invalid processing register (lib/privacy/processing-register.json):');
+    for (const problem of registerProblems) console.error(`  - ${problem}`);
+    process.exit(1);
+  }
   if (problems.length) {
     console.error('Unannotated PHI columns detected:');
     for (const problem of problems) console.error(`  - ${problem}`);
@@ -212,7 +269,7 @@ function main() {
     process.exit(1);
   }
 
-  const document = renderRopa(tables);
+  const document = renderRopa(tables, processors);
 
   if (check) {
     let existing = '';

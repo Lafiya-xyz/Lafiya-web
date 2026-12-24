@@ -11,6 +11,26 @@ import type {
   VerificationEvidenceStore,
 } from "./types";
 
+/** A ledger-range chunk of catch-up work recorded for parallel ingestion. */
+export interface IngestionChunk {
+  id: string;
+  stream: string;
+  startLedger: number;
+  endLedger: number;
+  status: "pending" | "leased" | "completed";
+  leaseOwner: string | null;
+  leaseExpiresAt: string | null;
+  completedAt: string | null;
+}
+
+/** Result of attempting to advance the commit cursor over contiguous chunks. */
+export interface CommitCursorAdvance {
+  previousCursor: string | null;
+  cursor: string | null;
+  advanced: boolean;
+  committedChunks: number;
+}
+
 function assertNoError(
   error: { message: string } | null,
   operation: string,
@@ -81,6 +101,168 @@ export class SupabaseVerificationEvidenceStore implements VerificationEvidenceSt
         { onConflict: "stream" },
       );
     assertNoError(error, "save protocol checkpoint");
+  }
+
+  /**
+   * Idempotent upsert of a finalized attestation event keyed on
+   * `(ledger, tx_hash, op_index, event_index)` so a chunk can be reprocessed
+   * safely without creating duplicates or gaps.
+   */
+  async upsertFinalizedEvent(
+    event: FinalizedAttestationEvent,
+    opIndex: number,
+  ): Promise<void> {
+    const { error } = await this.client
+      .from("finalized_attestation_evidence")
+      .upsert(
+        {
+          event_id: event.eventId,
+          intent_id: event.intentId,
+          record_commitment: event.recordCommitment,
+          attester_address: event.attesterAddress,
+          transaction_hash: event.transactionHash,
+          ledger_sequence: event.ledgerSequence,
+          ledger_hash: event.ledgerHash,
+          op_index: opIndex,
+          event_index: event.eventIndex,
+          observed_at: event.observedAt,
+          finalized_at: event.finalizedAt,
+          network_passphrase_hash: event.networkPassphraseHash,
+          contract_id: event.contractId,
+          contract_version: event.contractVersion,
+          schema_version: event.schemaVersion,
+          idempotency_key: event.idempotencyKey,
+        },
+        {
+          onConflict:
+            "ledger_sequence,transaction_hash,op_index,event_index",
+        },
+      );
+    assertNoError(error, "upsert finalized attestation evidence");
+  }
+
+  /** Record that a ledger-range chunk has been fully applied. */
+  async markChunkCompleted(chunkId: string): Promise<void> {
+    const { error } = await this.client
+      .from("indexer_ingestion_chunks")
+      .update({
+        status: "completed",
+        completed_at: new Date().toISOString(),
+        lease_owner: null,
+        lease_expires_at: null,
+      })
+      .eq("id", chunkId)
+      .eq("stream", "attestations");
+    assertNoError(error, "mark ingestion chunk completed");
+  }
+
+  /**
+   * Advance the commit cursor only over contiguous completed chunks. Returns
+   * the new cursor and whether it moved; gaps leave the cursor untouched so
+   * downstream state stays deterministic.
+   */
+  async advanceCommitCursor(): Promise<CommitCursorAdvance> {
+    const previousCursor = await this.getCursor();
+
+    const { data: chunks, error } = await this.client
+      .from("indexer_ingestion_chunks")
+      .select("id, start_ledger, end_ledger, status")
+      .eq("stream", "attestations")
+      .order("start_ledger", { ascending: true });
+    assertNoError(error, "read ingestion chunks");
+
+    if (!chunks || chunks.length === 0) {
+      return {
+        previousCursor,
+        cursor: previousCursor,
+        advanced: false,
+        committedChunks: 0,
+      };
+    }
+
+    const previousLedger = previousCursor
+      ? Number.parseInt(previousCursor, 10)
+      : null;
+
+    let contiguousEnd: number | null =
+      previousLedger !== null && Number.isFinite(previousLedger)
+        ? previousLedger
+        : null;
+    let committedChunks = 0;
+
+    for (const chunk of chunks) {
+      if (chunk.status !== "completed") break;
+      if (contiguousEnd === null) {
+        contiguousEnd = chunk.end_ledger;
+        committedChunks += 1;
+        continue;
+      }
+      if (chunk.start_ledger > contiguousEnd + 1) break;
+      if (chunk.end_ledger > contiguousEnd) {
+        contiguousEnd = chunk.end_ledger;
+      }
+      committedChunks += 1;
+    }
+
+    if (contiguousEnd === null || committedChunks === 0) {
+      return {
+        previousCursor,
+        cursor: previousCursor,
+        advanced: false,
+        committedChunks: 0,
+      };
+    }
+
+    const nextCursor = String(contiguousEnd);
+    if (nextCursor === previousCursor) {
+      return {
+        previousCursor,
+        cursor: previousCursor,
+        advanced: false,
+        committedChunks: 0,
+      };
+    }
+
+    await this.saveCursor(nextCursor);
+    return {
+      previousCursor,
+      cursor: nextCursor,
+      advanced: true,
+      committedChunks,
+    };
+  }
+
+  /** Detect gaps between the commit cursor and the next pending chunk. */
+  async detectGaps(): Promise<Array<{ startLedger: number; endLedger: number }>> {
+    const cursor = await this.getCursor();
+    const cursorLedger = cursor ? Number.parseInt(cursor, 10) : null;
+
+    const { data: chunks, error } = await this.client
+      .from("indexer_ingestion_chunks")
+      .select("start_ledger, end_ledger, status")
+      .eq("stream", "attestations")
+      .order("start_ledger", { ascending: true });
+    assertNoError(error, "read ingestion chunks for gap detection");
+
+    const gaps: Array<{ startLedger: number; endLedger: number }> = [];
+    let expectedNext =
+      cursorLedger !== null && Number.isFinite(cursorLedger)
+        ? cursorLedger + 1
+        : null;
+
+    for (const chunk of chunks ?? []) {
+      if (expectedNext !== null && chunk.start_ledger > expectedNext) {
+        gaps.push({
+          startLedger: expectedNext,
+          endLedger: chunk.start_ledger - 1,
+        });
+      }
+      if (expectedNext === null || chunk.end_ledger >= expectedNext) {
+        expectedNext = chunk.end_ledger + 1;
+      }
+    }
+
+    return gaps;
   }
 }
 

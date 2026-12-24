@@ -146,6 +146,17 @@ export type EmergencyContactNotificationEventRow = {
   sent_at: string;
 };
 
+/** Row shape of public.outbox (issue #624). Internal infrastructure table. */
+export type OutboxRow = {
+  id: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+  dispatched_at: string | null;
+  attempts: number;
+  last_error: string | null;
+};
+
 export type DisclosurePolicy = {
   version: 1;
   fields: Record<string, boolean>;
