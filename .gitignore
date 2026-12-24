@@ -12,6 +12,7 @@
 
 # testing
 /coverage
+/reports/
 # test snapshots (Vitest / Jest)
 **/__snapshots__/
 *.snap

@@ -12,6 +12,7 @@ import {
 } from "@/lib/sessions/throttle";
 import { coarseUserAgent } from "@/lib/sessions/user-agent";
 import type { Database } from "@/lib/supabase/types";
+import { setReturnTargetCookie } from "@/lib/url/return-target";
 
 const PROTECTED_PREFIXES = ["/profile"];
 const AUTH_ONLY_PATHS = ["/signin", "/signup"];
@@ -137,8 +138,9 @@ export async function proxy(request: NextRequest) {
 
   if (!user && isProtected) {
     const signInUrl = new URL("/signin", request.url);
-    signInUrl.searchParams.set("next", pathname);
-    return NextResponse.redirect(signInUrl);
+    const redirect = NextResponse.redirect(signInUrl);
+    setReturnTargetCookie(redirect, pathname);
+    return redirect;
   }
 
   if (user && isAuthOnly) {
@@ -152,8 +154,9 @@ export async function proxy(request: NextRequest) {
 
     if (!user) {
       const signInUrl = new URL("/signin", request.url);
-      signInUrl.searchParams.set("next", pathname);
-      return NextResponse.redirect(signInUrl);
+      const redirect = NextResponse.redirect(signInUrl);
+      setReturnTargetCookie(redirect, pathname);
+      return redirect;
     }
 
     // Roles come from app_metadata (service-role-set only). Non-admins are
@@ -167,9 +170,10 @@ export async function proxy(request: NextRequest) {
     const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
     if (aal?.currentLevel !== "aal2") {
       const mfaUrl = new URL("/signin", request.url);
-      mfaUrl.searchParams.set("next", pathname);
       mfaUrl.searchParams.set("mfa", "required");
-      return NextResponse.redirect(mfaUrl);
+      const redirect = NextResponse.redirect(mfaUrl);
+      setReturnTargetCookie(redirect, pathname);
+      return redirect;
     }
   }
 
