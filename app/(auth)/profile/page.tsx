@@ -14,6 +14,7 @@ import { getBaseUrl } from "@/lib/url/getBaseUrl";
 import { getAvatarSignedUrl } from "@/lib/storage/avatar";
 
 import { PreviewCardButton } from "./preview-card-button";
+import { ReloadOnPageRestore } from "./reload-on-page-restore";
 import { DownloadCardButton } from "./download-card-button";
 import { ProfileCompleteness } from "./profile-completeness";
 import { ThemeToggle } from "@/components/theme-toggle";
@@ -134,6 +135,7 @@ async function checkAttestationStaleness(
 function ProfileShellHeader() {
   return (
     <div className="flex items-center justify-between">
+      <ReloadOnPageRestore />
       <div>
         <h1 className="text-2xl font-semibold text-zinc-950 dark:text-zinc-50">
           Your Lafiya card

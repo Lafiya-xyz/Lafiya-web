@@ -43,3 +43,16 @@ _No annotated tables found. Run `supabase db reset && node scripts/generate-ropa
 against a database with the compliance migrations applied to populate this section._
 
 <!-- ROPA:TABLE_END -->
+## Processors and recipients
+
+Source: `lib/privacy/processing-register.json`. The patient-facing data map at
+`/profile/privacy/data-map` is generated from the same entries.
+
+| Processor or recipient | Kind | Data categories | Purpose | Legal basis | Retention | Patient setting |
+| --- | --- | --- | --- | --- | --- | --- |
+| SMS provider (Termii, with Twilio as backup) | processor | phone_number, notification_text | sms_notifications | contract | delivery_records | /profile#notification-preferences-heading |
+| Email provider | processor | email_address, notification_text | email_notifications | contract | delivery_records | /profile#notification-preferences-heading |
+| Stellar network (record fingerprints only) | processor | record_fingerprint | record_attestation | consent | public_ledger | /profile |
+| Responders with your card share link | recipient | fields_you_allowed | emergency_care | consent | share_expiry | /profile#privacy-controls-heading |
+| Responder devices that cache emergency fields | recipient | fields_you_allowed | offline_caching | consent | device_cache | /profile#privacy-controls-heading |
+

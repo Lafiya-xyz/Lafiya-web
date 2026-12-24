@@ -36,6 +36,7 @@ jobs:
 
       - run: npm run schedules:check
       - run: npm run alerts:check
+      - run: npm run linddun:check
 
       - run: npm run tokens:check
 
@@ -64,6 +65,7 @@ jobs:
       - run: npm run db:drift
       - run: npm run db:audit-rls
       - run: npm run db:deletion-policy
+      - run: npm run lineage:check
       - run: supabase stop
         if: always()
 

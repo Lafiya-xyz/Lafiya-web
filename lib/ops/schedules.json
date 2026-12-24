@@ -22,11 +22,11 @@
     {
       "name": "outbox-dispatch",
       "path": "/api/outbox/dispatch",
-      "schedule": "* * * * *",
+      "schedule": "*/5 * * * *",
       "owner": "notifications",
       "maxDurationSeconds": 30,
       "idempotency": "Outbox rows claimed with SKIP LOCKED; deliveries keyed by event ID.",
-      "maxStalenessSeconds": 600
+      "maxStalenessSeconds": 1800
     },
     {
       "name": "bulk-export",

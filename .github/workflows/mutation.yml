@@ -1,0 +1,68 @@
+name: Mutation tests
+
+# Issue #1038: mutation-test authorization and capability code so weakened
+# guards (flipped comparisons, dropped revocation checks, early `return true`)
+# fail CI. Pull requests run Stryker incrementally; a nightly run re-tests
+# every mutant on main and refreshes the incremental cache that PRs restore.
+# Thresholds ratchet via mutation-ratchet.json (see stryker.config.mjs).
+on:
+  pull_request:
+  schedule:
+    - cron: "30 3 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: mutation-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  mutation-pr:
+    name: Mutation tests (incremental)
+    if: ${{ github.event_name == 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - name: Restore Stryker incremental cache from main
+        uses: actions/cache/restore@v4
+        with:
+          path: reports/stryker-incremental.json
+          key: stryker-incremental-none-${{ github.run_id }}
+          restore-keys: |
+            stryker-incremental-main-
+      - run: npm run mutation:incremental
+      - run: node scripts/mutation-ratchet.mjs
+
+  mutation-full:
+    name: Mutation tests (full, nightly)
+    if: ${{ github.event_name != 'pull_request' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+          cache: npm
+      - run: npm ci
+      - run: npx stryker run --incremental --force
+      - run: node scripts/mutation-ratchet.mjs --update
+      - name: Save Stryker incremental cache for PRs
+        uses: actions/cache/save@v4
+        with:
+          path: reports/stryker-incremental.json
+          key: stryker-incremental-main-${{ github.sha }}
+      - uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        if: ${{ !cancelled() }}
+        with:
+          name: mutation-report
+          path: reports/mutation
+          retention-days: 14

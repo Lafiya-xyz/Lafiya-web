@@ -198,3 +198,64 @@ export function formatDate(
   const date = parseDate(value);
   return date ? buildFormatter(locale, unambiguousDateOptions).format(date) : fallback;
 }
+
+/**
+ * Issue #1063: payout expected-arrival dates are business days in Nigeria, so
+ * they must be rendered in Africa/Lagos (WAT, UTC+1, no DST) rather than the
+ * host timezone. A settlement instant late on a UTC day can already be the
+ * next calendar day in Lagos.
+ */
+export const PAYOUT_TIMEZONE = "Africa/Lagos";
+
+const payoutDateOptions: Intl.DateTimeFormatOptions = {
+  ...unambiguousDateOptions,
+  timeZone: PAYOUT_TIMEZONE,
+};
+
+/**
+ * Format an instant as the calendar date it falls on in Africa/Lagos, e.g.
+ * "05 Mar 2026". Used for "expected in your account by" dates so the value is
+ * identical regardless of the process TZ. Returns `fallback` for null/invalid
+ * input.
+ */
+export function formatPayoutDate(
+  value: string | number | Date | null | undefined,
+  fallback = "Unavailable",
+  locale?: string | null,
+): string {
+  const ms = parseInstant(value);
+  if (ms === null) return fallback;
+  const date = new Date(ms);
+  const resolved = resolveLocale(locale);
+  try {
+    return new Intl.DateTimeFormat(resolved, payoutDateOptions).format(date);
+  } catch {
+    return new Intl.DateTimeFormat("en-NG", payoutDateOptions).format(date);
+  }
+}
+
+/**
+ * Calendar date (YYYY-MM-DD) of an instant in Africa/Lagos — the key used by
+ * the payout business-day calendar. Returns `null` for null/invalid input.
+ */
+export function toPayoutDateString(
+  value: string | number | Date | null | undefined,
+): string | null {
+  const ms = parseInstant(value);
+  if (ms === null) return null;
+  // en-CA renders ISO-like YYYY-MM-DD; build it explicitly to avoid relying on
+  // locale data for the numeric ordering.
+  const parts = new Intl.DateTimeFormat("en-GB", {
+    timeZone: PAYOUT_TIMEZONE,
+    year: "numeric",
+    month: "2-digit",
+    day: "2-digit",
+  }).formatToParts(new Date(ms));
+  const get = (type: Intl.DateTimeFormatPartTypes) =>
+    parts.find((p) => p.type === type)?.value ?? "";
+  const year = get("year");
+  const month = get("month");
+  const day = get("day");
+  if (!year || !month || !day) return null;
+  return `${year}-${month}-${day}`;
+}

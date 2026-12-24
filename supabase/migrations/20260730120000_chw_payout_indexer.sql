@@ -123,3 +123,52 @@ revoke all on function public.apply_chw_attestation(text, text, timestamptz) fro
 revoke all on function public.apply_chw_payout(text, text, numeric, text, timestamptz, text) from public;
 grant execute on function public.apply_chw_attestation(text, text, timestamptz) to service_role;
 grant execute on function public.apply_chw_payout(text, text, numeric, text, timestamptz, text) to service_role;
+
+-- Operator-editable payout calendar overrides (issue #1063).
+-- Rows either declare a non-working day (holiday) or configure the cut-off time
+-- for a payout anchor. All times are interpreted in Africa/Lagos (WAT, UTC+1,
+-- no DST), so cut-off times are stored as local wall-clock times.
+create table public.payout_calendar_overrides (
+  id uuid primary key default gen_random_uuid(),
+  -- Calendar date the override applies to (local date in Africa/Lagos).
+  override_date date not null,
+  -- 'holiday' marks the date as non-working; 'anchor_cutoff' configures an anchor.
+  kind text not null check (kind in ('holiday', 'anchor_cutoff')),
+  -- Anchor identifier for cut-off rows (e.g. 'daily', 'weekly_monday').
+  anchor text,
+  -- Local wall-clock cut-off time for the anchor (Africa/Lagos).
+  cutoff_time time,
+  -- Human-readable reason, e.g. 'Eid al-Fitr (declared)'.
+  reason text,
+  -- Whether the override is currently active; operators can disable without deleting.
+  is_active boolean not null default true,
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now(),
+  constraint payout_calendar_overrides_kind_fields check (
+    (kind = 'holiday' and anchor is null and cutoff_time is null)
+    or (kind = 'anchor_cutoff' and anchor is not null and cutoff_time is not null)
+  )
+);
+
+-- One active holiday declaration per date, and one active cut-off per anchor/date.
+create unique index payout_calendar_overrides_holiday_date_unique
+  on public.payout_calendar_overrides (override_date)
+  where kind = 'holiday' and is_active;
+
+create unique index payout_calendar_overrides_anchor_cutoff_unique
+  on public.payout_calendar_overrides (override_date, anchor)
+  where kind = 'anchor_cutoff' and is_active;
+
+-- Date-range lookups for calendar resolution and anchor cut-off resolution.
+create index payout_calendar_overrides_date_idx
+  on public.payout_calendar_overrides (override_date)
+  where is_active;
+
+create index payout_calendar_overrides_anchor_date_idx
+  on public.payout_calendar_overrides (anchor, override_date)
+  where kind = 'anchor_cutoff' and is_active;
+
+alter table public.payout_calendar_overrides enable row level security;
+
+revoke all on public.payout_calendar_overrides from anon, authenticated;
+grant select, insert, update, delete on public.payout_calendar_overrides to service_role;
