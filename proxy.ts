@@ -7,6 +7,10 @@ import {
 
 import { clientEnv } from "@/lib/env";
 import {
+  checkSessionLifetime,
+  endSessionByPolicy,
+} from "@/lib/sessions/lifetime";
+import {
   createSessionTouchThrottle,
   sessionIdFromAccessToken,
 } from "@/lib/sessions/throttle";
@@ -16,6 +20,10 @@ import { setReturnTargetCookie } from "@/lib/url/return-target";
 
 const PROTECTED_PREFIXES = ["/profile"];
 const AUTH_ONLY_PATHS = ["/signin", "/signup"];
+const CSP_REPORT_PATH = "/api/csp-report";
+const CSP_REPORT_ENDPOINT_NAME = "csp-endpoint";
+const ANALYTICS_PATH = "/api/analytics";
+const sessionTouchThrottle = createSessionTouchThrottle();
 
 // Issue #1147: shared with app/api/csp-report and app/api/e so the CSP
 // reporting endpoint and the analytics beacon stay in sync with the proxy.
@@ -89,17 +97,39 @@ export async function proxy(request: NextRequest) {
     data: { user },
   } = await supabase.auth.getUser();
 
+  const { pathname } = request.nextUrl;
+  const isPublicCard = pathname === "/card" || pathname.startsWith("/card/");
+  const isAnalytics = pathname === ANALYTICS_PATH;
+
+  let sessionEnded = false;
   if (user) {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const sessionId = sessionIdFromAccessToken(session?.access_token);
+
+    // Issue #1041: idle and absolute lifetimes per role. Checked before the
+    // touch so an expired session is never refreshed. The public card page is
+    // served without a redirect, but the session is still ended.
+    if (sessionId) {
+      const lifetime = await checkSessionLifetime(supabase, {
+        isAdmin: getAdminRoles(user).length > 0,
+        now: Date.now(),
+      });
+      if (lifetime.status === "expired") {
+        sessionEnded = true;
+        await endSessionByPolicy(supabase, lifetime);
+        await supabase.auth.signOut({ scope: "local" });
+        if (!isPublicCard) return sessionExpiredRedirect(request, response);
+      }
+    }
+
     // Last-seen for the sessions panel (#523). getUser() above has already
     // verified the token with the Auth server. The session id read here is
     // only a throttle key: touch_my_session() takes the real one from the
     // JWT Postgres verifies, and rewrites last_seen_at at most once per
     // five minutes.
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    const sessionId = sessionIdFromAccessToken(session?.access_token);
-    if (sessionId && sessionTouchThrottle.shouldTouch(sessionId)) {
+    if (sessionId && !sessionEnded && sessionTouchThrottle.shouldTouch(sessionId)) {
       const { browser, os } = coarseUserAgent(
         request.headers.get("user-agent"),
       );
@@ -113,10 +143,6 @@ export async function proxy(request: NextRequest) {
       if (event) event.waitUntil(touch);
     }
   }
-
-  const { pathname } = request.nextUrl;
-  const isPublicCard = pathname === "/card" || pathname.startsWith("/card/");
-  const isAnalytics = pathname === ANALYTICS_PATH;
 
   if (isAnalytics) {
     // The analytics beacon is cookieless and must not be cached, indexed, or

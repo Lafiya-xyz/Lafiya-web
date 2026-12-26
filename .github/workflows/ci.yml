@@ -85,6 +85,7 @@ jobs:
           diff -u supabase/schema.snapshot.sql /tmp/schema.sql
       - run: npm run db:drift
       - run: npm run db:audit-rls
+      - run: npm run db:privileges
       - run: npm run db:deletion-policy
       - run: npm run lineage:check
       - run: supabase stop

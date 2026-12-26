@@ -1,3 +1,7 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+
+import { serverEnv } from "@/lib/env-server";
+import { enqueueErasureNotices } from "@/lib/privacy/erasure";
 import type { createAdminClient } from "@/lib/supabase/admin";
 import { voidWalletPasses } from "@/lib/wallet-passes/updates-runtime";
 
