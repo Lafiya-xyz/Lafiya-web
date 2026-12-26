@@ -33,77 +33,8 @@ export async function deleteAccountAndData(
   admin: AdminClient,
   userId: string,
 ): Promise<void> {
-  // 0. Crypto-shred: destroy the per-user DEK before deleting any rows so that
-  //    residual ciphertext in backups becomes undecryptable. The audit row
-  //    records only the event and a key fingerprint, never PHI.
-  const { data: keyRow, error: keyLookupError } = await (
-    admin.from("user_data_keys") as unknown as {
-      select: (cols: string) => {
-        eq: (
-          col: string,
-          val: string,
-        ) => {
-          maybeSingle: () => Promise<{
-            data: { key_fingerprint: string | null } | null;
-            error: { message: string } | null;
-          }>;
-        };
-      };
-    }
-  )
-    .select("key_fingerprint")
-    .eq("user_id", userId)
-    .maybeSingle();
-
-  if (keyLookupError) {
-    throw new Error(
-      `Failed to look up account data key: ${keyLookupError.message}`,
-      { cause: keyLookupError },
-    );
-  }
-
-  const { error: shredError } = await (
-    admin.from("user_data_keys") as unknown as {
-      delete: () => {
-        eq: (
-          col: string,
-          val: string,
-        ) => Promise<{ error: { message: string } | null }>;
-      };
-    }
-  )
-    .delete()
-    .eq("user_id", userId);
-
-  if (shredError) {
-    throw new Error(
-      `Failed to destroy account data key: ${shredError.message}`,
-      { cause: shredError },
-    );
-  }
-
-  const { error: auditError } = await (
-    admin.from("account_shred_audit") as unknown as {
-      insert: (
-        row: Record<string, unknown>,
-      ) => Promise<{ error: { message: string } | null }>;
-    }
-  ).insert({
-    user_id: userId,
-    event: "dek_destroyed",
-    key_fingerprint: keyRow?.key_fingerprint ?? null,
-    shredded_at: new Date().toISOString(),
-  });
-
-  if (auditError) {
-    throw new Error(
-      `Failed to record key shred event: ${auditError.message}`,
-      { cause: auditError },
-    );
-  }
-
-  // 1. Revoke all active capability shares so no previously-shared link can
-  //    resolve to the patient's data after deletion.
+  // 1. Revoke all active capability shares first so no previously-shared link
+  //    can resolve to the patient's data, even if later steps are delayed.
   //
   //    The `Update: never` type on emergency_capabilities prevents unintended
   //    mutations from client-side code. The service-role admin client used
@@ -185,12 +116,83 @@ export async function deleteAccountAndData(
   }
 
   // 3. Delete the auth user. The DB cascade removes the profiles row and all
-  //    remaining relational data tied to this user_id.
+  //    remaining relational data tied to this user_id. This must happen before
+  //    the DEK is destroyed so the key is never gone while the account can
+  //    still sign in.
   const { error: deleteError } = await admin.auth.admin.deleteUser(userId);
 
   if (deleteError) {
     throw new Error(`Failed to delete account: ${deleteError.message}`, {
       cause: deleteError,
     });
+  }
+
+  // 4. Crypto-shred last: destroy the per-user DEK so residual ciphertext in
+  //    point-in-time backups becomes undecryptable. The audit row records only
+  //    the event and a key fingerprint, never PHI.
+  const { data: keyRow, error: keyLookupError } = await (
+    admin.from("user_data_keys") as unknown as {
+      select: (cols: string) => {
+        eq: (
+          col: string,
+          val: string,
+        ) => {
+          maybeSingle: () => Promise<{
+            data: { key_fingerprint: string | null } | null;
+            error: { message: string } | null;
+          }>;
+        };
+      };
+    }
+  )
+    .select("key_fingerprint")
+    .eq("user_id", userId)
+    .maybeSingle();
+
+  if (keyLookupError) {
+    throw new Error(
+      `Failed to look up account data key: ${keyLookupError.message}`,
+      { cause: keyLookupError },
+    );
+  }
+
+  const { error: shredError } = await (
+    admin.from("user_data_keys") as unknown as {
+      delete: () => {
+        eq: (
+          col: string,
+          val: string,
+        ) => Promise<{ error: { message: string } | null }>;
+      };
+    }
+  )
+    .delete()
+    .eq("user_id", userId);
+
+  if (shredError) {
+    throw new Error(
+      `Failed to destroy account data key: ${shredError.message}`,
+      { cause: shredError },
+    );
+  }
+
+  const { error: auditError } = await (
+    admin.from("account_shred_audit") as unknown as {
+      insert: (
+        row: Record<string, unknown>,
+      ) => Promise<{ error: { message: string } | null }>;
+    }
+  ).insert({
+    user_id: userId,
+    event: "dek_destroyed",
+    key_fingerprint: keyRow?.key_fingerprint ?? null,
+    shredded_at: new Date().toISOString(),
+  });
+
+  if (auditError) {
+    throw new Error(
+      `Failed to record key shred event: ${auditError.message}`,
+      { cause: auditError },
+    );
   }
 }

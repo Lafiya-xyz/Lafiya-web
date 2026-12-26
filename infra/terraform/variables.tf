@@ -88,6 +88,24 @@ variable "dns_short_link_domain" {
   default     = "lafiya.link"
 }
 
+variable "dns_secondary_provider" {
+  description = "Secondary authoritative DNS provider for the card and short-link zones (issue #1079)."
+  type        = string
+  default     = "dnsimple"
+}
+
+variable "dns_secondary_nameservers" {
+  description = "Nameservers advertised by the secondary DNS provider."
+  type        = list(string)
+  default     = ["ns1.dnsimple.com", "ns2.dnsimple.com"]
+}
+
+variable "dns_primary_nameservers" {
+  description = "Nameservers advertised by the primary (Cloudflare) DNS provider."
+  type        = list(string)
+  default     = ["ns1.cloudflare.com", "ns2.cloudflare.com"]
+}
+
 variable "dns_vercel_cname_target" {
   description = "CNAME target Vercel assigns to the project."
   type        = string

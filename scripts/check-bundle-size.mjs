@@ -26,8 +26,8 @@
  *    pre-rendered .html sibling); we gzip it in-memory and assert the size.
  */
 
-import { readFileSync, statSync, readdirSync } from "node:fs";
-import { join, resolve } from "node:path";
+import { readFileSync, statSync, readdirSync, writeFileSync } from "node:fs";
+import { join, resolve, dirname, relative } from "node:path";
 import { gzipSync } from "node:zlib";
 
 const ROOT = resolve(new URL(".", import.meta.url).pathname, "..");
@@ -38,6 +38,17 @@ const JS_BUDGET_BYTES = 60 * 1024; // 60 kB
 const CSS_BUDGET_BYTES = 20 * 1024; // 20 kB
 const LITE_BUDGET_BYTES = 10 * 1024; // 10 kB gzipped (issue #535)
 const SCANNER_FALLBACK_BUDGET_BYTES = 55 * 1024; // 55 kB gzipped (issue #758 QR decoder fallback budget)
+
+// ─── Serverless function (traced) budgets — issue #1072 ──────────────────────
+// Traced bundle sizes are computed from `.next/server/**/*.nft.json` emitted by
+// `next build`. Budgets are per route class so latency-critical routes cannot
+// silently absorb heavy dependencies (PDF, image processing, wallet signing,
+// Stellar SDK).
+const TRACED_BUDGET_BYTES = 5 * 1024 * 1024; // 5 MB traced (card routes)
+const CARD_TRACED_BUDGET_BYTES = 5 * 1024 * 1024; // 5 MB traced (card routes)
+const DEFAULT_TRACED_BUDGET_BYTES = 25 * 1024 * 1024; // 25 MB traced (other routes)
+const CARD_FORBIDDEN_PACKAGES = ["sharp", "pdf", "@stellar/stellar-sdk"];
+const TRACED_REPORT_PATH = join(ROOT, "bundle-size-report.md");
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
 function fileSize(relativePath) {
@@ -298,6 +309,166 @@ if (scannerChunkFound && scannerFallbackGzipBytes !== null) {
 } else {
   console.log("  (Scanner fallback chunk check will run after build emits chunks)");
 }
+console.log("──────────────────────────────────────────────────────────────────\n");
+
+// ─── Serverless function traced bundle audit (issue #1072) ───────────────────
+// Parse every `.next/server/**/*.nft.json` file, resolve the traced file list
+// (paths are relative to the .nft.json file), sum unique file sizes, and check
+// per-route-class budgets plus forbidden heavy dependencies on card routes.
+function walkFiles(dir, predicate, acc = []) {
+  let entries;
+  try {
+    entries = readdirSync(dir, { withFileTypes: true });
+  } catch {
+    return acc;
+  }
+  for (const entry of entries) {
+    const full = join(dir, entry.name);
+    if (entry.isDirectory()) {
+      walkFiles(full, predicate, acc);
+    } else if (predicate(entry.name, full)) {
+      acc.push(full);
+    }
+  }
+  return acc;
+}
+
+function routeClassFor(nftPath) {
+  const rel = relative(join(NEXT_DIR, "server"), nftPath).replace(/\\/g, "/");
+  // Card routes: app/(public)/card/**, app/card/**, and app/api/card/**
+  if (
+    /(^|\/)app\/(\(public\)\/)?card\//.test(rel) ||
+    /(^|\/)app\/api\/card\//.test(rel)
+  ) {
+    return "card";
+  }
+  if (/(^|\/)app\/api\//.test(rel)) return "api";
+  if (/(^|\/)pages\/api\//.test(rel)) return "api";
+  return "page";
+}
+
+function tracedBudgetFor(routeClass) {
+  return routeClass === "card"
+    ? CARD_TRACED_BUDGET_BYTES
+    : DEFAULT_TRACED_BUDGET_BYTES;
+}
+
+function isForbiddenPackage(filePath, pkg) {
+  const normalized = filePath.replace(/\\/g, "/");
+  if (pkg.startsWith("@")) {
+    return normalized.includes(`/node_modules/${pkg}/`);
+  }
+  return normalized.includes(`/node_modules/${pkg}/`);
+}
+
+console.log("\n── Serverless function traced bundles (issue #1072) ─────────────");
+const nftFiles = walkFiles(
+  join(NEXT_DIR, "server"),
+  (name) => name.endsWith(".nft.json"),
+);
+
+const tracedRoutes = [];
+for (const nftPath of nftFiles) {
+  let parsed;
+  try {
+    parsed = JSON.parse(readFileSync(nftPath, "utf8"));
+  } catch {
+    console.warn(`  ⚠ Could not parse ${nftPath}`);
+    continue;
+  }
+  const files = Array.isArray(parsed.files) ? parsed.files : [];
+  const baseDir = dirname(nftPath);
+  const seen = new Set();
+  let totalBytes = 0;
+  const forbiddenHits = new Set();
+
+  for (const relFile of files) {
+    const abs = resolve(baseDir, relFile);
+    if (seen.has(abs)) continue;
+    seen.add(abs);
+    try {
+      totalBytes += statSync(abs).size;
+    } catch {
+      /* file missing on disk — skip */
+    }
+    for (const pkg of CARD_FORBIDDEN_PACKAGES) {
+      if (isForbiddenPackage(abs, pkg)) forbiddenHits.add(pkg);
+    }
+  }
+
+  const routeClass = routeClassFor(nftPath);
+  const budget = tracedBudgetFor(routeClass);
+  const routeName = relative(join(NEXT_DIR, "server"), nftPath).replace(
+    /\.nft\.json$/,
+    "",
+  );
+  tracedRoutes.push({
+    routeName,
+    routeClass,
+    fileCount: seen.size,
+    totalBytes,
+    budget,
+    forbiddenHits: [...forbiddenHits],
+  });
+}
+
+tracedRoutes.sort((a, b) => b.totalBytes - a.totalBytes);
+
+if (tracedRoutes.length === 0) {
+  console.warn(
+    "  ⚠ No .nft.json files found under .next/server/ — skipping traced bundle audit.",
+  );
+} else {
+  for (const r of tracedRoutes) {
+    const over = r.totalBytes > r.budget;
+    const forbidden = r.routeClass === "card" && r.forbiddenHits.length > 0;
+    const status = over || forbidden ? "✗" : "✓";
+    console.log(
+      `  ${status} [${r.routeClass}] ${r.routeName}: ${kb(r.totalBytes)} (${r.fileCount} files, budget ≤ ${kb(r.budget)})`,
+    );
+    if (over) {
+      console.error(
+        `    ✗ Traced budget exceeded: ${kb(r.totalBytes)} > ${kb(r.budget)}`,
+      );
+      failed = true;
+    }
+    if (forbidden) {
+      console.error(
+        `    ✗ Forbidden heavy dependencies traced into card route: ${r.forbiddenHits.join(", ")}`,
+      );
+      failed = true;
+    }
+  }
+}
+
+// Emit a markdown report (used by CI to post on PRs).
+try {
+  const lines = [
+    "# Serverless function bundle report",
+    "",
+    "Traced bundle sizes computed from `.next/server/**/*.nft.json`.",
+    "",
+    "| Route | Class | Traced size | Files | Budget | Status |",
+    "| --- | --- | --- | --- | --- | --- |",
+  ];
+  for (const r of tracedRoutes) {
+    const over = r.totalBytes > r.budget;
+    const forbidden = r.routeClass === "card" && r.forbiddenHits.length > 0;
+    const status = over || forbidden ? "FAIL" : "OK";
+    const notes = forbidden
+      ? ` (forbidden: ${r.forbiddenHits.join(", ")})`
+      : "";
+    lines.push(
+      `| \`${r.routeName}\` | ${r.routeClass} | ${kb(r.totalBytes)} | ${r.fileCount} | ≤ ${kb(r.budget)} | ${status}${notes} |`,
+    );
+  }
+  lines.push("");
+  writeFileSync(TRACED_REPORT_PATH, lines.join("\n"), "utf8");
+  console.log(`  Report written to ${relative(ROOT, TRACED_REPORT_PATH)}`);
+} catch (err) {
+  console.warn(`  ⚠ Could not write traced bundle report: ${err.message}`);
+}
+
 console.log("──────────────────────────────────────────────────────────────────\n");
 
 if (failed) {

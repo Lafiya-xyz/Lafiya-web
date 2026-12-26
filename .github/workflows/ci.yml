@@ -32,12 +32,16 @@ jobs:
           restore-keys: |
             turbo-${{ runner.os }}-
 
+      - name: Verify lockfile matches package.json
+        run: |
+          npm install --package-lock-only --ignore-scripts
+          git diff --exit-code -- package-lock.json
+
       - run: npm run turbo:lint
 
       - run: npm run schedules:check
       - run: npm run alerts:check
-      - run: npm run check:adrs
-      - run: npm run adr:index:check
+      - run: npm run linddun:check
 
       - run: npm run tokens:check
 
@@ -60,12 +64,28 @@ jobs:
           node-version: 24
           cache: npm
       - run: npm ci
+      - name: Verify migration files are not truncated
+        run: npm run migration:lint
       - uses: supabase/setup-cli@46f7f98c7f948ad727d22c1e67fab04c223a0520 # v3
       - run: supabase start
-      - run: supabase db reset
+      - name: Apply full migration chain from an empty database
+        run: supabase db reset
+      - name: Dump schema and compare against committed snapshot
+        run: |
+          supabase db dump --schema public --file /tmp/schema.sql
+          if [ ! -f supabase/schema.snapshot.sql ]; then
+            echo "::error::supabase/schema.snapshot.sql is missing; commit the dumped schema snapshot."
+            exit 1
+          fi
+          if [ ! -s /tmp/schema.sql ]; then
+            echo "::error::schema dump is empty or truncated."
+            exit 1
+          fi
+          diff -u supabase/schema.snapshot.sql /tmp/schema.sql
       - run: npm run db:drift
       - run: npm run db:audit-rls
       - run: npm run db:deletion-policy
+      - run: npm run lineage:check
       - run: supabase stop
         if: always()
 

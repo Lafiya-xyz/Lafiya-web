@@ -1,0 +1,17 @@
+{
+  "k": 10,
+  "total_rounded": 10000,
+  "dims": {
+    "blood_group": { "O+": 2600, "A+": 2100, "B+": 1300, "AB+": 400, "O-": 600, "A-": 500, "B-": 300, "AB-": 150, "unknown": 2050 },
+    "genotype": { "AA": 4300, "AS": 3500, "SS": 400, "SC": 300, "AC": 250, "unknown": 1250 },
+    "language": { "en": 3000, "ha": 2500, "yo": 2800, "ig": 1500, "unknown": 200 },
+    "age_decade": { "0": 1200, "1": 1500, "2": 1700, "3": 1600, "4": 1300, "5": 1000, "6": 800, "7": 500, "8": 250, "9": 150 },
+    "allergy_count": { "0": 6800, "1": 1900, "2": 900, "3": 250, "4": 150 },
+    "emergency_contacts": { "0": 1500, "1": 3500, "2": 3800, "3": 1200 }
+  },
+  "chronic_given_allergy": {
+    "allergy": { "n": 3200, "with_chronic": 1100 },
+    "no_allergy": { "n": 6800, "with_chronic": 900 }
+  },
+  "medication": { "n": 10000, "with_medication": 2000 }
+}
