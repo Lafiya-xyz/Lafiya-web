@@ -349,3 +349,266 @@ comment on function public.get_my_payout_holds() is
 
 revoke all on function public.get_my_payout_holds() from public;
 grant execute on function public.get_my_payout_holds() to authenticated;
+
+-- Issue #1068: minimum payout thresholds with accrual roll-over.
+--
+-- Per-verification payouts are often tiny. Instead of settling each one, we
+-- accrue earnings per CHW in a liability ledger and release a payout only when
+-- the accrued balance passes a configurable threshold or the oldest unsettled
+-- entry reaches the maximum accrual age, whichever comes first.
+--
+-- Invariant (property-test friendly):
+--   sum(settled accrual entries) + remaining accrual = sum(earned entries)
+-- which is checked by public.assert_payout_accrual_invariant().
+
+-- Versioned rate-card extension: threshold and max accrual age live on the
+-- rate card so they version with the incentive schedule.
+create table public.payout_rate_card_accrual_policies (
+  id uuid primary key default gen_random_uuid(),
+  rate_card_id text not null check (length(rate_card_id) between 1 and 128),
+  min_payout_threshold_stroops bigint not null default 0
+    check (min_payout_threshold_stroops >= 0),
+  max_accrual_age_seconds integer not null default 2592000
+    check (max_accrual_age_seconds between 0 and 31536000),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create unique index payout_rate_card_accrual_policies_unique
+  on public.payout_rate_card_accrual_policies(rate_card_id);
+
+comment on table public.payout_rate_card_accrual_policies is
+  'Versioned rate-card accrual policy: minimum payout threshold and maximum accrual age. Issue #1068.';
+
+-- Per-anchor minimum overrides. An anchor may reject amounts below its own
+-- minimum, so the effective threshold is max(rate card threshold, anchor min).
+create table public.payout_anchor_minimums (
+  id uuid primary key default gen_random_uuid(),
+  anchor_id text not null check (length(anchor_id) between 1 and 128),
+  asset_identifier text not null check (length(asset_identifier) between 1 and 128),
+  min_payout_threshold_stroops bigint not null
+    check (min_payout_threshold_stroops >= 0),
+  created_at timestamptz not null default now(),
+  updated_at timestamptz not null default now()
+);
+create unique index payout_anchor_minimums_unique
+  on public.payout_anchor_minimums(anchor_id, asset_identifier);
+
+comment on table public.payout_anchor_minimums is
+  'Per-anchor minimum off-ramp amounts, used to raise the effective payout threshold. Issue #1068.';
+
+-- Per-CHW accrual ledger. Each earned verification is one entry in the CHW's
+-- liability account. `settled_at`/`payout_id` are stamped when the entry is
+-- included in a payout batch.
+create table public.payout_accrual_entries (
+  id uuid primary key default gen_random_uuid(),
+  chw_id uuid not null,
+  source_obligation_id uuid references public.payout_obligations(id) on delete set null,
+  source_record_hash text check (source_record_hash is null or length(source_record_hash) between 1 and 256),
+  amount_stroops bigint not null check (amount_stroops > 0),
+  earned_at timestamptz not null default now(),
+  settled_at timestamptz,
+  payout_id uuid,
+  created_at timestamptz not null default now(),
+  constraint payout_accrual_entries_settlement_shape check (
+    (settled_at is null) = (payout_id is null)
+  )
+);
+create index payout_accrual_entries_chw_unsettled_idx
+  on public.payout_accrual_entries(chw_id, earned_at)
+  where settled_at is null;
+create index payout_accrual_entries_payout_idx
+  on public.payout_accrual_entries(payout_id)
+  where payout_id is not null;
+create unique index payout_accrual_entries_source_unique
+  on public.payout_accrual_entries(source_obligation_id)
+  where source_obligation_id is not null;
+
+comment on table public.payout_accrual_entries is
+  'Per-CHW payout accrual liability ledger. Issue #1068.';
+
+-- Links each payout to the accrual entries it settles.
+create table public.payout_accrual_settlements (
+  id uuid primary key default gen_random_uuid(),
+  payout_id uuid not null,
+  accrual_entry_id uuid not null references public.payout_accrual_entries(id) on delete restrict,
+  amount_stroops bigint not null check (amount_stroops > 0),
+  created_at timestamptz not null default now()
+);
+create unique index payout_accrual_settlements_entry_unique
+  on public.payout_accrual_settlements(accrual_entry_id);
+create index payout_accrual_settlements_payout_idx
+  on public.payout_accrual_settlements(payout_id);
+
+comment on table public.payout_accrual_settlements is
+  'Which accrual entries each payout settles. Issue #1068.';
+
+-- Resolve the effective threshold for a rate card, optionally raised by an
+-- anchor minimum. Missing policy rows fall back to zero (no threshold).
+create function public.resolve_payout_threshold_stroops(
+  p_rate_card_id text,
+  p_anchor_id text default null,
+  p_asset_identifier text default null
+) returns bigint
+language sql stable set search_path = '' as $$
+  select greatest(
+    coalesce(
+      (select min_payout_threshold_stroops
+         from public.payout_rate_card_accrual_policies
+        where rate_card_id = p_rate_card_id),
+      0::bigint
+    ),
+    coalesce(
+      (select min_payout_threshold_stroops
+         from public.payout_anchor_minimums
+        where anchor_id = p_anchor_id
+          and asset_identifier = p_asset_identifier),
+      0::bigint
+    )
+  );
+$$;
+
+create function public.resolve_max_accrual_age_seconds(
+  p_rate_card_id text
+) returns integer
+language sql stable set search_path = '' as $$
+  select coalesce(
+    (select max_accrual_age_seconds
+       from public.payout_rate_card_accrual_policies
+      where rate_card_id = p_rate_card_id),
+    2592000
+  );
+$$;
+
+-- Releasable balance and expected release date for a CHW. Bigint-safe: all
+-- arithmetic stays in bigint and never passes through floating point.
+create function public.get_chw_accrual_status(
+  p_chw_id uuid,
+  p_rate_card_id text,
+  p_anchor_id text default null,
+  p_asset_identifier text default null,
+  p_now timestamptz default now()
+) returns table (
+  accrued_balance_stroops bigint,
+  releasable_balance_stroops bigint,
+  threshold_stroops bigint,
+  max_accrual_age_seconds integer,
+  oldest_unsettled_earned_at timestamptz,
+  expected_release_at timestamptz,
+  is_releasable boolean
+)
+language sql stable set search_path = '' as $$
+  with unsettled as (
+    select amount_stroops, earned_at
+      from public.payout_accrual_entries
+     where chw_id = p_chw_id and settled_at is null
+  ),
+  agg as (
+    select
+      coalesce(sum(amount_stroops), 0::bigint) as balance,
+      min(earned_at) as oldest_earned_at
+    from unsettled
+  ),
+  policy as (
+    select
+      public.resolve_payout_threshold_stroops(p_rate_card_id, p_anchor_id, p_asset_identifier) as threshold,
+      public.resolve_max_accrual_age_seconds(p_rate_card_id) as max_age
+  )
+  select
+    agg.balance,
+    case
+      when agg.balance >= policy.threshold then agg.balance
+      when agg.oldest_earned_at is not null
+        and agg.oldest_earned_at + make_interval(secs => policy.max_age) <= p_now
+        then agg.balance
+      else 0::bigint
+    end as releasable_balance,
+    policy.threshold,
+    policy.max_age,
+    agg.oldest_earned_at,
+    case
+      when agg.oldest_earned_at is null then null
+      when agg.balance >= policy.threshold then p_now
+      else agg.oldest_earned_at + make_interval(secs => policy.max_age)
+    end as expected_release_at,
+    (agg.balance > 0 and (
+      agg.balance >= policy.threshold
+      or (agg.oldest_earned_at is not null
+          and agg.oldest_earned_at + make_interval(secs => policy.max_age) <= p_now)
+    )) as is_releasable
+  from agg, policy;
+$$;
+
+comment on function public.get_chw_accrual_status(uuid, text, text, text, timestamptz) is
+  'Releasable accrual balance and expected release date for a CHW. Issue #1068.';
+
+-- Invariant check: sum(settled) + remaining accrual = sum(earned). Returns
+-- true when the ledger is consistent for the CHW (or for all CHWs when null).
+create function public.assert_payout_accrual_invariant(
+  p_chw_id uuid default null
+) returns boolean
+language sql stable set search_path = '' as $$
+  with earned as (
+    select coalesce(sum(amount_stroops), 0::bigint) as total
+      from public.payout_accrual_entries
+     where p_chw_id is null or chw_id = p_chw_id
+  ),
+  remaining as (
+    select coalesce(sum(amount_stroops), 0::bigint) as total
+      from public.payout_accrual_entries
+     where settled_at is null
+       and (p_chw_id is null or chw_id = p_chw_id)
+  ),
+  settled as (
+    select coalesce(sum(amount_stroops), 0::bigint) as total
+      from public.payout_accrual_settlements s
+      join public.payout_accrual_entries e on e.id = s.accrual_entry_id
+     where p_chw_id is null or e.chw_id = p_chw_id
+  )
+  select (earned.total = remaining.total + settled.total)
+    from earned, remaining, settled;
+$$;
+
+comment on function public.assert_payout_accrual_invariant(uuid) is
+  'Property-test invariant: sum(settled) + remaining accrual = sum(earned). Issue #1068.';
+
+-- RLS: CHWs read their own accruals; only the service role writes.
+alter table public.payout_accrual_entries enable row level security;
+alter table public.payout_accrual_settlements enable row level security;
+alter table public.payout_rate_card_accrual_policies enable row level security;
+alter table public.payout_anchor_minimums enable row level security;
+
+create policy payout_accrual_entries_chw_select
+  on public.payout_accrual_entries for select
+  to authenticated
+  using (chw_id = auth.uid());
+
+create policy payout_accrual_settlements_chw_select
+  on public.payout_accrual_settlements for select
+  to authenticated
+  using (
+    exists (
+      select 1 from public.payout_accrual_entries e
+       where e.id = accrual_entry_id and e.chw_id = auth.uid()
+    )
+  );
+
+revoke all on public.payout_accrual_entries from anon, authenticated;
+revoke all on public.payout_accrual_settlements from anon, authenticated;
+revoke all on public.payout_rate_card_accrual_policies from anon, authenticated;
+revoke all on public.payout_anchor_minimums from anon, authenticated;
+
+grant select on public.payout_accrual_entries to authenticated;
+grant select on public.payout_accrual_settlements to authenticated;
+grant select, insert, update, delete on public.payout_accrual_entries to service_role;
+grant select, insert, update, delete on public.payout_accrual_settlements to service_role;
+grant select, insert, update, delete on public.payout_rate_card_accrual_policies to service_role;
+grant select, insert, update, delete on public.payout_anchor_minimums to service_role;
+
+revoke all on function public.resolve_payout_threshold_stroops(text, text, text) from public;
+revoke all on function public.resolve_max_accrual_age_seconds(text) from public;
+revoke all on function public.get_chw_accrual_status(uuid, text, text, text, timestamptz) from public;
+revoke all on function public.assert_payout_accrual_invariant(uuid) from public;
+grant execute on function public.resolve_payout_threshold_stroops(text, text, text) to service_role;
+grant execute on function public.resolve_max_accrual_age_seconds(text) to service_role;
+grant execute on function public.get_chw_accrual_status(uuid, text, text, text, timestamptz) to service_role, authenticated;
+grant execute on function public.assert_payout_accrual_invariant(uuid) to service_role;
