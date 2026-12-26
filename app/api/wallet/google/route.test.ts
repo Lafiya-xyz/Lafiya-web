@@ -1,8 +1,14 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-const { mockGetUser, mockLogError } = vi.hoisted(() => ({
+const { mockGetUser, mockLogError, mockConsumeOperationCost } = vi.hoisted(() => ({
   mockGetUser: vi.fn(),
   mockLogError: vi.fn(),
+  mockConsumeOperationCost: vi.fn(async () => ({
+    allowed: true,
+    remaining: 26,
+    retryAfter: 0,
+    resetAt: 0,
+  })),
 }));
 
 vi.mock("@/lib/supabase/server", () => ({
@@ -12,6 +18,10 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 vi.mock("@/lib/logging/logger", () => ({
   logError: mockLogError,
+}));
+vi.mock("@/lib/gcra-limit", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/gcra-limit")>()),
+  consumeOperationCost: mockConsumeOperationCost,
 }));
 
 import { POST } from "./route";

@@ -313,39 +313,255 @@ export function decodeScVal(base64: string): NativeScVal {
 }
 
 // ---------------------------------------------------------------------------
-// RPC response metadata
+// Submission result classification (Issue #1058)
+//
+// Every Stellar/Soroban result code that can come back from a submission or a
+// simulation is enumerated in a discriminated union below. The mapping table
+// is typed as `Record<SubmissionErrorCode, SubmissionAction>` so that adding a
+// code to the union without mapping it fails compilation, and the `never`
+// check in `classifySubmissionResult` guarantees the switch is exhaustive.
+
+export type SubmissionAction =
+  | "retry_same_tx"
+  | "rebuild_new_sequence"
+  | "bump_fee"
+  | "restore_footprint"
+  | "fail_permanent";
+
+export type SubmissionErrorCode =
+  // TransactionResultCode
+  | "txSUCCESS"
+  | "txFAILED"
+  | "txTOO_EARLY"
+  | "txTOO_LATE"
+  | "txMISSING_OPERATION"
+  | "txBAD_SEQ"
+  | "txBAD_AUTH"
+  | "txINSUFFICIENT_BALANCE"
+  | "txNO_ACCOUNT"
+  | "txINSUFFICIENT_FEE"
+  | "txBAD_AUTH_EXTRA"
+  | "txINTERNAL_ERROR"
+  | "txNOT_SUPPORTED"
+  | "txFEE_BUMP_INNER_FAILED"
+  | "txBAD_SPONSORSHIP"
+  | "txBAD_MIN_SEQ_AGE_OR_GAP"
+  | "txMALFORMED"
+  | "txSOROBAN_INVALID"
+  // OperationResultCode
+  | "opINNER"
+  | "opBAD_AUTH"
+  | "opNO_ACCOUNT"
+  | "opNOT_SUPPORTED"
+  | "opTOO_MANY_SUBENTRIES"
+  | "opEXCEEDED_WORK_LIMIT"
+  | "opTOO_MANY_TRUSTLINES"
+  // InvokeHostFunctionResultCode
+  | "INVOKE_HOST_FUNCTION_SUCCESS"
+  | "INVOKE_HOST_FUNCTION_MALFORMED"
+  | "INVOKE_HOST_FUNCTION_TRAPPED"
+  | "INVOKE_HOST_FUNCTION_RESOURCE_LIMIT_EXCEEDED"
+  | "INVOKE_HOST_FUNCTION_ENTRY_ARCHIVED"
+  | "INVOKE_HOST_FUNCTION_INSUFFICIENT_REFUNDABLE_FEE"
+  // RPC status
+  | "rpcDUPLICATE"
+  | "rpcTRY_AGAIN_LATER"
+  | "rpcERROR"
+  // Simulation error
+  | "simulationError"
+  | "simulationRestoreRequired"
+  | "simulationBudgetExceeded"
+  | "simulationUnknown";
+
+export interface SubmissionClassification {
+  action: SubmissionAction;
+  retryAfter: number | null;
+  metricLabel: string;
+}
+
+const SUBMISSION_ACTION_TABLE: Record<SubmissionErrorCode, SubmissionAction> = {
+  txSUCCESS: "fail_permanent",
+  txFAILED: "fail_permanent",
+  txTOO_EARLY: "retry_same_tx",
+  txTOO_LATE: "rebuild_new_sequence",
+  txMISSING_OPERATION: "fail_permanent",
+  txBAD_SEQ: "rebuild_new_sequence",
+  txBAD_AUTH: "fail_permanent",
+  txINSUFFICIENT_BALANCE: "fail_permanent",
+  txNO_ACCOUNT: "fail_permanent",
+  txINSUFFICIENT_FEE: "bump_fee",
+  txBAD_AUTH_EXTRA: "fail_permanent",
+  txINTERNAL_ERROR: "retry_same_tx",
+  txNOT_SUPPORTED: "fail_permanent",
+  txFEE_BUMP_INNER_FAILED: "fail_permanent",
+  txBAD_SPONSORSHIP: "fail_permanent",
+  txBAD_MIN_SEQ_AGE_OR_GAP: "rebuild_new_sequence",
+  txMALFORMED: "fail_permanent",
+  txSOROBAN_INVALID: "fail_permanent",
+  opINNER: "fail_permanent",
+  opBAD_AUTH: "fail_permanent",
+  opNO_ACCOUNT: "fail_permanent",
+  opNOT_SUPPORTED: "fail_permanent",
+  opTOO_MANY_SUBENTRIES: "fail_permanent",
+  opEXCEEDED_WORK_LIMIT: "fail_permanent",
+  opTOO_MANY_TRUSTLINES: "fail_permanent",
+  INVOKE_HOST_FUNCTION_SUCCESS: "fail_permanent",
+  INVOKE_HOST_FUNCTION_MALFORMED: "fail_permanent",
+  INVOKE_HOST_FUNCTION_TRAPPED: "fail_permanent",
+  INVOKE_HOST_FUNCTION_RESOURCE_LIMIT_EXCEEDED: "bump_fee",
+  INVOKE_HOST_FUNCTION_ENTRY_ARCHIVED: "restore_footprint",
+  INVOKE_HOST_FUNCTION_INSUFFICIENT_REFUNDABLE_FEE: "bump_fee",
+  rpcDUPLICATE: "retry_same_tx",
+  rpcTRY_AGAIN_LATER: "retry_same_tx",
+  rpcERROR: "retry_same_tx",
+  simulationError: "fail_permanent",
+  simulationRestoreRequired: "restore_footprint",
+  simulationBudgetExceeded: "bump_fee",
+  simulationUnknown: "fail_permanent",
+};
+
+const RETRY_AFTER_MS: Partial<Record<SubmissionErrorCode, number>> = {
+  txTOO_EARLY: 1_000,
+  txINTERNAL_ERROR: 2_000,
+  rpcDUPLICATE: 1_000,
+  rpcTRY_AGAIN_LATER: 2_000,
+  rpcERROR: 1_000,
+};
 
 /**
- * Ledger metadata surfaced from a Soroban RPC response.
+ * Map a raw submission/simulation result code to a retry action.
  *
- * `latestLedgerCloseTime` is the ledger close time (Unix seconds) reported by
- * the RPC node. Freshness and expiry decisions must be judged against this
- * value rather than the server wall clock, so callers can detect a lagging
- * node and fail closed. It is `undefined` when the RPC response omitted it.
+ * The switch is exhaustive over `SubmissionErrorCode`; the `never` assignment
+ * makes an unmapped code a compile-time error.
  */
-export interface LedgerMetadata {
-  latestLedger: number;
-  latestLedgerCloseTime?: number;
+export function classifySubmissionResult(
+  code: SubmissionErrorCode,
+): SubmissionClassification {
+  let action: SubmissionAction;
+  switch (code) {
+    case "txSUCCESS":
+    case "txFAILED":
+    case "txMISSING_OPERATION":
+    case "txBAD_AUTH":
+    case "txINSUFFICIENT_BALANCE":
+    case "txNO_ACCOUNT":
+    case "txBAD_AUTH_EXTRA":
+    case "txNOT_SUPPORTED":
+    case "txFEE_BUMP_INNER_FAILED":
+    case "txBAD_SPONSORSHIP":
+    case "txMALFORMED":
+    case "txSOROBAN_INVALID":
+    case "opINNER":
+    case "opBAD_AUTH":
+    case "opNO_ACCOUNT":
+    case "opNOT_SUPPORTED":
+    case "opTOO_MANY_SUBENTRIES":
+    case "opEXCEEDED_WORK_LIMIT":
+    case "opTOO_MANY_TRUSTLINES":
+    case "INVOKE_HOST_FUNCTION_SUCCESS":
+    case "INVOKE_HOST_FUNCTION_MALFORMED":
+    case "INVOKE_HOST_FUNCTION_TRAPPED":
+    case "simulationError":
+    case "simulationUnknown":
+      action = "fail_permanent";
+      break;
+    case "txTOO_EARLY":
+    case "txINTERNAL_ERROR":
+    case "rpcDUPLICATE":
+    case "rpcTRY_AGAIN_LATER":
+    case "rpcERROR":
+      action = "retry_same_tx";
+      break;
+    case "txTOO_LATE":
+    case "txBAD_SEQ":
+    case "txBAD_MIN_SEQ_AGE_OR_GAP":
+      action = "rebuild_new_sequence";
+      break;
+    case "txINSUFFICIENT_FEE":
+    case "INVOKE_HOST_FUNCTION_RESOURCE_LIMIT_EXCEEDED":
+    case "INVOKE_HOST_FUNCTION_INSUFFICIENT_REFUNDABLE_FEE":
+    case "simulationBudgetExceeded":
+      action = "bump_fee";
+      break;
+    case "INVOKE_HOST_FUNCTION_ENTRY_ARCHIVED":
+    case "simulationRestoreRequired":
+      action = "restore_footprint";
+      break;
+    default: {
+      const exhaustive: never = code;
+      throw new Error(`Unclassified submission code: ${String(exhaustive)}`);
+    }
+  }
+  const tableAction = SUBMISSION_ACTION_TABLE[code];
+  if (tableAction !== action) {
+    throw new Error(`Submission action table mismatch for ${code}`);
+  }
+  return {
+    action,
+    retryAfter: RETRY_AFTER_MS[code] ?? null,
+    metricLabel: `submission_${action}`,
+  };
 }
 
 /**
- * Extract ledger metadata from a raw `simulateTransaction` (or
- * `getLatestLedger`) JSON response. Returns `undefined` when the response does
- * not carry a usable `latestLedger`, so callers can fail closed.
+ * Decode a base64 `TransactionResult` XDR into the top-level result code.
+ * Only the outer discriminant is read; the inner operation results are not
+ * needed to pick a retry action.
  */
-export function extractLedgerMetadata(
-  response: unknown,
-): LedgerMetadata | undefined {
-  if (!response || typeof response !== "object") return undefined;
-  const record = response as Record<string, unknown>;
-  const latestLedger = record.latestLedger;
-  if (typeof latestLedger !== "number" || !Number.isFinite(latestLedger)) {
-    return undefined;
+export function decodeTransactionResultCode(base64: string): SubmissionErrorCode {
+  const reader = new XdrReader(Uint8Array.from(Buffer.from(base64, "base64")));
+  const feeCharged = reader.i64();
+  void feeCharged;
+  const resultCode = reader.i32();
+  const codes: Record<number, SubmissionErrorCode> = {
+    [-1]: "txFAILED",
+    [-2]: "txTOO_EARLY",
+    [-3]: "txTOO_LATE",
+    [-4]: "txMISSING_OPERATION",
+    [-5]: "txBAD_SEQ",
+    [-6]: "txBAD_AUTH",
+    [-7]: "txINSUFFICIENT_BALANCE",
+    [-8]: "txNO_ACCOUNT",
+    [-9]: "txINSUFFICIENT_FEE",
+    [-10]: "txBAD_AUTH_EXTRA",
+    [-11]: "txINTERNAL_ERROR",
+    [-12]: "txNOT_SUPPORTED",
+    [-13]: "txFEE_BUMP_INNER_FAILED",
+    [-14]: "txBAD_SPONSORSHIP",
+    [-15]: "txBAD_MIN_SEQ_AGE_OR_GAP",
+    [-16]: "txMALFORMED",
+    [-17]: "txSOROBAN_INVALID",
+  };
+  return codes[resultCode] ?? "simulationUnknown";
+}
+
+/**
+ * Decode a base64 `SimulateTransactionResponse` error string (as returned by
+ * Soroban RPC) into a typed submission code.
+ */
+export function decodeSimulationError(error: string): SubmissionErrorCode {
+  const normalized = error.toLowerCase();
+  if (normalized.includes("restore") || normalized.includes("archived")) {
+    return "simulationRestoreRequired";
   }
-  const rawCloseTime = record.latestLedgerCloseTime;
-  const latestLedgerCloseTime =
-    typeof rawCloseTime === "number" && Number.isFinite(rawCloseTime)
-      ? rawCloseTime
-      : undefined;
-  return { latestLedger, latestLedgerCloseTime };
+  if (normalized.includes("budget") || normalized.includes("resource")) {
+    return "simulationBudgetExceeded";
+  }
+  if (normalized.includes("error")) return "simulationError";
+  return "simulationUnknown";
+}
+
+/**
+ * Emit the action-labelled submission metric. Dashboards aggregate on
+ * `metricLabel` so outcomes are broken down by retry action.
+ */
+export function emitSubmissionMetric(
+  classification: SubmissionClassification,
+  emit: (label: string) => void = defaultMetricSink,
+): void {
+  emit(classification.metricLabel);
+}
+
+function defaultMetricSink(label: string): void {
+  if (typeof console !== "undefined") console.debug(`[metric] ${label}`);
 }

@@ -10,126 +10,72 @@ import type {
 } from "./types";
 
 /**
- * Classification of an inbound operation observed on a treasury or CHW
- * account. Only `expected` operations are allowed to touch the main payout
- * tables; everything else is quarantined so it cannot bloat or poison
- * reconciliation.
+ * A disjoint ledger range of catch-up work (Issue #1060). Chunks are leased by
+ * workers, fetched/decoded in parallel, and applied strictly in ledger order
+ * through a commit cursor so downstream state stays deterministic.
  */
-export type InboundClassification = "expected" | "unsolicited";
-
-export interface InboundClassificationInput {
-  /** Stellar account the operation was sent to (treasury or CHW). */
-  destination?: string;
-  /** Stellar account the operation was sent from. */
-  source?: string;
-  /** Asset code, if the operation carries an asset. */
-  assetCode?: string;
-  /** Asset issuer, if the operation carries an asset. */
-  assetIssuer?: string;
-  /** Memo text attached to the transaction, if any. */
-  memo?: string;
-  /** Amount in stroops (or asset base units) as a string. */
-  amount?: string;
+export interface LedgerRangeChunk {
+  /** Stable chunk ID, e.g. `payments:1000-1999`. */
+  chunkId: string;
+  kind: "attestations" | "payments";
+  startLedger: number;
+  /** Inclusive upper bound of the chunk. */
+  endLedger: number;
+  status: "pending" | "leased" | "fetched" | "applied";
+  /** Worker that currently holds the lease, if any. */
+  leaseOwner?: string;
+  /** Epoch millis of the last heartbeat for the lease. */
+  leaseHeartbeatAt?: number;
+  /** Number of events decoded for this chunk (for throughput metrics). */
+  eventCount?: number;
 }
 
-export interface InboundClassifierConfig {
-  /** Allowlisted funder accounts whose deposits are expected. */
-  allowedFunders: ReadonlySet<string>;
-  /** Expected memo prefixes/patterns for legitimate deposits. */
-  expectedMemoPatterns: readonly RegExp[];
-  /** Minimum amount (inclusive) below which a payment is treated as dust. */
-  dustThreshold: string;
-  /** Pinned USDC issuer expected for USDC deposits. */
-  usdcIssuer: string;
+/** Metrics emitted by the sharded ingestion path (Issue #1060). */
+export interface ShardIngestionMetrics {
+  /** Ledgers between the commit cursor and the highest known ledger. */
+  lagLedgers: number;
+  /** Chunks applied since the last metrics snapshot. */
+  chunksApplied: number;
+  /** Events applied since the last metrics snapshot. */
+  eventsApplied: number;
+  /** Number of leases whose heartbeat is older than the stuck threshold. */
+  stuckLeases: number;
 }
 
-const DEFAULT_EXPECTED_MEMO_PATTERNS: readonly RegExp[] = [
-  /^chw[-_:]?[a-z0-9-]+$/i,
-  /^payout[-_:]?[a-z0-9-]+$/i,
-  /^disbursement[-_:]?[a-z0-9-]+$/i,
-];
-
-const DEFAULT_DUST_THRESHOLD = "1000000"; // 0.1 USDC (7 decimals)
-
-/**
- * Classify an inbound operation as `expected` or `unsolicited`.
- *
- * Expected operations are:
- *  - deposits from an allowlisted funder account, or
- *  - USDC transfers from the pinned USDC issuer, or
- *  - operations carrying an expected memo pattern,
- * provided they are not dust (below the dust threshold).
- *
- * Everything else (dust, unknown assets, unknown memos, unknown senders) is
- * classified as `unsolicited` and quarantined.
- */
-export function classifyInboundOperation(
-  input: InboundClassificationInput,
-  config: Partial<InboundClassifierConfig> = {},
-): InboundClassification {
-  const allowedFunders = config.allowedFunders ?? new Set<string>();
-  const expectedMemoPatterns = config.expectedMemoPatterns ?? DEFAULT_EXPECTED_MEMO_PATTERNS;
-  const dustThreshold = config.dustThreshold ?? DEFAULT_DUST_THRESHOLD;
-  const usdcIssuer = config.usdcIssuer ?? PINNED_USDC_ISSUER;
-
-  // Dust payments are always unsolicited regardless of sender.
-  if (input.amount !== undefined) {
-    try {
-      if (BigInt(input.amount) < BigInt(dustThreshold)) {
-        return "unsolicited";
-      }
-    } catch {
-      // Non-numeric amount: treat as unsolicited to be safe.
-      return "unsolicited";
-    }
-  }
-
-  const fromAllowedFunder = input.source !== undefined && allowedFunders.has(input.source);
-  const fromPinnedUsdcIssuer =
-    input.assetIssuer !== undefined &&
-    input.assetIssuer === usdcIssuer &&
-    (input.assetCode === undefined || input.assetCode.toUpperCase() === "USDC");
-
-  const hasExpectedMemo =
-    input.memo !== undefined && expectedMemoPatterns.some((pattern) => pattern.test(input.memo!));
-
-  if (fromAllowedFunder || fromPinnedUsdcIssuer || hasExpectedMemo) {
-    return "expected";
-  }
-
-  return "unsolicited";
+/** Store surface required for sharded ingestion. Optional so existing stores keep working. */
+export interface ShardedPayoutIndexerStore extends PayoutIndexerStore {
+  /** Record a set of disjoint ledger-range chunks (idempotent on chunkId). */
+  upsertChunks?(chunks: LedgerRangeChunk[]): Promise<void>;
+  /** List chunks for a kind, ordered by startLedger. */
+  listChunks?(kind: "attestations" | "payments"): Promise<LedgerRangeChunk[]>;
+  /** Lease a pending chunk to a worker with a heartbeat timestamp. */
+  leaseChunk?(
+    kind: "attestations" | "payments",
+    owner: string,
+    nowMs: number,
+  ): Promise<LedgerRangeChunk | null>;
+  /** Refresh the heartbeat for a leased chunk. */
+  heartbeatChunk?(chunkId: string, owner: string, nowMs: number): Promise<void>;
+  /** Mark a chunk as fetched (decoded) with its event count. */
+  markChunkFetched?(chunkId: string, owner: string, eventCount: number): Promise<void>;
+  /** Mark a chunk as applied. */
+  markChunkApplied?(chunkId: string, owner: string): Promise<void>;
+  /** Read the commit cursor for a kind (last contiguous applied ledger). */
+  getCommitCursor?(kind: "attestations" | "payments"): Promise<number>;
+  /** Advance the commit cursor, only over contiguous applied chunks. */
+  advanceCommitCursor?(kind: "attestations" | "payments", ledger: number): Promise<number>;
+  /** Release a lease so another worker can pick the chunk up. */
+  releaseChunk?(chunkId: string, owner: string): Promise<void>;
 }
 
-/**
- * Size-bounded quarantine table for unsolicited inbound operations. Stores
- * aggregated counters keyed by a coarse signature (source + asset + memo
- * presence) rather than raw memo text, so spam cannot bloat the table or
- * inject misleading text into operator views.
- */
-export interface UnsolicitedQuarantineStore {
-  /** Record a batch of unsolicited operations, aggregating counters. */
-  recordUnsolicited(
-    signature: string,
-    count: number,
-    sample: { source?: string; assetCode?: string; hasMemo: boolean },
-  ): Promise<void>;
-  /** Read the current aggregated counter for a signature. */
-  getUnsolicitedCount(signature: string): Promise<number>;
-}
-
-export const MAX_QUARANTINE_SIGNATURES = 1000;
-export const UNSOLICITED_VOLUME_ALERT_THRESHOLD = 100;
-
-/**
- * Build a coarse, memo-free signature for an unsolicited operation so that
- * aggregated counters stay bounded and never store raw memo text.
- */
-export function unsolicitedSignature(input: InboundClassificationInput): string {
-  const source = input.source ?? "unknown";
-  const asset = input.assetCode ? `${input.assetCode}:${input.assetIssuer ?? "native"}` : "native";
-  const hasMemo = input.memo !== undefined && input.memo.length > 0 ? "memo" : "nomemo";
-  return `${source}|${asset}|${hasMemo}`;
-}
+/** Default chunk size in ledgers for catch-up splitting. */
+const DEFAULT_CHUNK_SIZE_LEDGERS = 1000;
+/** Lease heartbeat interval in millis. */
+const CHUNK_HEARTBEAT_INTERVAL_MS = 10_000;
+/** A lease with no heartbeat for this long is considered stuck. */
+const STUCK_LEASE_THRESHOLD_MS = 60_000;
+/** Maximum chunks fetched concurrently per worker. */
+const MAX_PARALLEL_CHUNK_FETCHES = 4;
 
 /**
  * Durable queue abstraction used to move background work off the cron-triggered
@@ -262,6 +208,161 @@ export class PayoutIndexer {
    */
   runOnce(): Promise<PayoutIndexerSummary> {
     return this.runLeased("payout-indexer", () => this.runOnceUnleased());
+  }
+
+  /**
+   * Split catch-up work into disjoint ledger-range chunks (Issue #1060).
+   * Idempotent: existing chunks are left untouched.
+   */
+  async planChunks(
+    kind: "attestations" | "payments",
+    fromLedger: number,
+    toLedger: number,
+    chunkSize = DEFAULT_CHUNK_SIZE_LEDGERS,
+  ): Promise<LedgerRangeChunk[]> {
+    const store = this.store as ShardedPayoutIndexerStore;
+    if (!store.upsertChunks) {
+      return [];
+    }
+
+    const chunks: LedgerRangeChunk[] = [];
+    for (let start = fromLedger; start <= toLedger; start += chunkSize) {
+      const end = Math.min(start + chunkSize - 1, toLedger);
+      chunks.push({
+        chunkId: `${kind}:${start}-${end}`,
+        kind,
+        startLedger: start,
+        endLedger: end,
+        status: "pending",
+      });
+    }
+
+    await store.upsertChunks(chunks);
+    return chunks;
+  }
+
+  /**
+   * Process a single leased chunk: fetch/decode its events, then apply them in
+   * ledger order. Upserts are idempotent on
+   * `(ledger, tx_hash, op_index, event_index)` so reprocessing is safe.
+   */
+  async processChunk(
+    chunk: LedgerRangeChunk,
+    owner: string,
+  ): Promise<{ events: number; applied: boolean }> {
+    const store = this.store as ShardedPayoutIndexerStore;
+    if (!store.markChunkFetched || !store.markChunkApplied) {
+      return { events: 0, applied: false };
+    }
+
+    const heartbeat = setInterval(() => {
+      void store.heartbeatChunk?.(chunk.chunkId, owner, Date.now()).catch((error) => {
+        logWarn("Chunk heartbeat failed", { chunkId: chunk.chunkId, error });
+      });
+    }, CHUNK_HEARTBEAT_INTERVAL_MS);
+
+    try {
+      // Fetch and decode the chunk's events.
+      const page =
+        chunk.kind === "payments"
+          ? await this.payouts.read(String(chunk.startLedger), this.startPaymentCursor)
+          : await this.attestations.read(String(chunk.startLedger), this.startLedger);
+
+      const inRange = page.events.filter((event) => {
+        const ledger = "ledger" in event && event.ledger ? Number(event.ledger) : chunk.startLedger;
+        return ledger >= chunk.startLedger && ledger <= chunk.endLedger;
+      });
+
+      await store.markChunkFetched(chunk.chunkId, owner, inRange.length);
+
+      // Apply in ledger order. Upserts are idempotent on the event key.
+      const ordered = [...inRange].sort((a, b) => {
+        const la = "ledger" in a && a.ledger ? Number(a.ledger) : 0;
+        const lb = "ledger" in b && b.ledger ? Number(b.ledger) : 0;
+        return la - lb;
+      });
+
+      for (const event of ordered) {
+        if (chunk.kind === "payments") {
+          await this.store.applyPayout(event as Parameters<PayoutIndexerStore["applyPayout"]>[0]);
+        } else {
+          await this.store.applyAttestation(
+            event as Parameters<PayoutIndexerStore["applyAttestation"]>[0],
+          );
+        }
+      }
+
+      await store.markChunkApplied(chunk.chunkId, owner);
+      return { events: ordered.length, applied: true };
+    } catch (error) {
+      logError("Chunk processing failed", error);
+      await store.releaseChunk?.(chunk.chunkId, owner);
+      throw error;
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
+
+  /**
+   * Run a sharded catch-up pass (Issue #1060): lease chunks, fetch/decode in
+   * parallel, and apply in ledger order via the commit cursor. Returns metrics
+   * for lag, chunk throughput and stuck leases.
+   */
+  async runSharded(owner = `worker-${process.pid}`): Promise<ShardIngestionMetrics> {
+    const store = this.store as ShardedPayoutIndexerStore;
+    const metrics: ShardIngestionMetrics = {
+      lagLedgers: 0,
+      chunksApplied: 0,
+      eventsApplied: 0,
+      stuckLeases: 0,
+    };
+
+    if (!store.leaseChunk || !store.listChunks || !store.advanceCommitCursor) {
+      return metrics;
+    }
+
+    for (const kind of ["payments", "attestations"] as const) {
+      // Lease up to MAX_PARALLEL_CHUNK_FETCHES chunks and fetch/decode in parallel.
+      const leased: LedgerRangeChunk[] = [];
+      for (let i = 0; i < MAX_PARALLEL_CHUNK_FETCHES; i++) {
+        const chunk = await store.leaseChunk(kind, owner, Date.now());
+        if (!chunk) break;
+        leased.push(chunk);
+      }
+
+      const results = await Promise.all(
+        leased.map((chunk) => this.processChunk(chunk, owner)),
+      );
+
+      metrics.chunksApplied += results.filter((r) => r.applied).length;
+      metrics.eventsApplied += results.reduce((sum, r) => sum + r.events, 0);
+
+      // Advance the commit cursor only over contiguous applied chunks.
+      const chunks = await store.listChunks(kind);
+      let commitCursor = (await store.getCommitCursor?.(kind)) ?? 0;
+      for (const chunk of chunks) {
+        if (chunk.status !== "applied") break;
+        if (chunk.startLedger > commitCursor + 1 && commitCursor !== 0) break;
+        commitCursor = Math.max(commitCursor, chunk.endLedger);
+      }
+      await store.advanceCommitCursor(kind, commitCursor);
+
+      // Stuck lease detection.
+      const now = Date.now();
+      metrics.stuckLeases += chunks.filter(
+        (c) =>
+          c.status === "leased" &&
+          c.leaseHeartbeatAt !== undefined &&
+          now - c.leaseHeartbeatAt > STUCK_LEASE_THRESHOLD_MS,
+      ).length;
+
+      // Lag = highest known ledger minus commit cursor.
+      const highest = chunks.reduce((max, c) => Math.max(max, c.endLedger), 0);
+      metrics.lagLedgers = Math.max(metrics.lagLedgers, highest - commitCursor);
+    }
+
+    logInfo("Sharded payout indexer run completed", { ...metrics, owner });
+    return metrics;
   }
 
   private async runOnceUnleased(): Promise<PayoutIndexerSummary> {

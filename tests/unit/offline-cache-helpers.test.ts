@@ -170,6 +170,38 @@ describe("offline-cache-helpers", () => {
       );
       expect(html).toContain("Synthetic Patient");
     });
+
+    it("never stores special-category medications or conditions (issue #1043)", async () => {
+      const envelope = await createOfflineEnvelope(
+        sourceHtml({
+          projection: {
+            name: "Synthetic Patient",
+            age: 20,
+            bloodGroup: "O+",
+            genotype: "AS",
+            allergies: ["Penicillin"],
+            medications: ["Synthetic ARV"],
+            chronicConditions: ["Synthetic psychiatric condition"],
+            emergencyContacts: [],
+            language: "Hausa",
+          },
+        }),
+        "2026-08-21T00:00:00.000Z",
+      );
+      expect(envelope!.projection.medications).toBeNull();
+      expect(envelope!.projection.chronicConditions).toBeNull();
+      expect(JSON.stringify(envelope)).not.toContain("Synthetic ARV");
+      expect(JSON.stringify(envelope)).not.toContain("Synthetic psychiatric");
+
+      const html = renderOfflineEnvelope(envelope);
+      expect(html).toContain(
+        "<h2>Current medications</h2><p>Not stored offline. Check online for current details.</p>",
+      );
+      expect(html).toContain(
+        "<h2>Chronic conditions / implants</h2><p>Not stored offline. Check online for current details.</p>",
+      );
+      expect(html).not.toContain("Synthetic ARV");
+    });
   });
 
   describe("encryption at rest (issue #630)", () => {

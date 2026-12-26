@@ -41,7 +41,15 @@ const CACHE_CONTROL =
   "private, max-age=60, stale-while-revalidate=30";
 
 type AttestationLookupOutcome =
-  "invalid_request" | "rate_limited" | "verified" | "not_found" | "error" | "not_modified";
+  | "invalid_request"
+  | "rate_limited"
+  | "verified"
+  | "revoked"
+  | "expired"
+  | "not_found"
+  | "unavailable"
+  | "error"
+  | "not_modified";
 
 function latencyBucket(elapsedMs: number): string {
   if (elapsedMs < 100) return "under_100_ms";
@@ -80,11 +88,13 @@ function logLookupCompleted(
  */
 function deriveETag(body: {
   verified: boolean;
+  state: string;
   attestation: { attester?: string; timestamp?: number } | null;
   ledger: { sequence?: number } | null;
 }): string {
   const stable = JSON.stringify({
     v: body.verified,
+    s: body.state,
     l: body.ledger?.sequence ?? null,
     a: body.attestation
       ? {

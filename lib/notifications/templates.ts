@@ -14,6 +14,8 @@
  * If a requested locale is absent for a template, `en` is used as the fallback.
  */
 
+import { DomainError } from "@/lib/errors/domain-error";
+
 import type { RenderedMessage, SupportedLocale } from "./types";
 
 // ─── PHI lint ───────────────────────────────────────────────────────────────
@@ -48,10 +50,10 @@ const PHI_BLOCKLIST = new Set([
 function assertNoPhi(vars: Record<string, string>): void {
   for (const key of Object.keys(vars)) {
     if (PHI_BLOCKLIST.has(key.toLowerCase())) {
-      throw new Error(
-        `Notification template variable "${key}" is a PHI/sensitive field and ` +
-          `must not be sent to notification providers.`,
-      );
+      // Only the field name is recorded: it is a fixed key, never a value.
+      throw new DomainError("NOTIFICATION_PHI_FIELD_BLOCKED", {
+        details: { field: key },
+      });
     }
   }
 }
@@ -182,6 +184,35 @@ const TEMPLATES: TemplateMap = {
       body: "Lafiya: oṣiṣẹ ìlera àdúgbò ṣèbẹ̀wò sí ọ lónìí? Dáhùn BẸ́Ẹ̀NI tàbí RÁRÁ. Dáhùn STOP láti jáde.",
     },
   },
+
+  /**
+   * Sent to a CHW when a payout batch is scheduled, telling them when to
+   * expect funds in their account (issue #1063).
+   * Variables: {expected_date} (business-day date, e.g. "Mon, 3 Feb 2025"),
+   *   {amount} (formatted payout amount), {currency}.
+   */
+  "payout.expected_arrival": {
+    en: {
+      subject: "Your payout is on the way",
+      body: "Lafiya: your payout of {amount} {currency} is scheduled. Expected in your account by {expected_date}. No action needed.",
+    },
+    ha: {
+      subject: "Biyan kuɗinka yana zuwa",
+      body: "Lafiya: an tsara biyan kuɗinka na {amount} {currency}. Ana sa ran shi a asusunka zuwa {expected_date}. Babu abin da za ka yi.",
+    },
+    ig: {
+      subject: "Ịkwụ ụgwọ gị na-abịa",
+      body: "Lafiya: e mere ndokwa maka ịkwụ ụgwọ gị nke {amount} {currency}. A na-atụ anya ya n'akanti gị tupu {expected_date}. Ọ dịghị ihe ị ga-eme.",
+    },
+    yo: {
+      subject: "Ìsanwó rẹ ń bọ̀",
+      body: "Lafiya: a ti ṣètò ìsanwó rẹ tí ó jẹ́ {amount} {currency}. A ń retí rẹ̀ nínú àkántì rẹ ní {expected_date}. Kò sí ohun tí o ní láti ṣe.",
+    },
+    pcm: {
+      subject: "Your payout dey come",
+      body: "Lafiya: we don schedule your payout of {amount} {currency}. You go see am for your account by {expected_date}. Nothing you need do.",
+    },
+  },
 };
 
 export type TemplateId = keyof typeof TEMPLATES;
@@ -226,6 +257,7 @@ export const SMS_SEGMENT_BUDGETS: Record<TemplateId, number> = {
   "emergency.card_accessed": 2,
   "chw.verification_complete": 2,
   "chw.reattestation_requested": 2,
+  "payout.expected_arrival": 2,
 };
 
 // ─── Renderer ───────────────────────────────────────────────────────────────
@@ -245,15 +277,17 @@ export function renderTemplate(
 
   const localeMap = TEMPLATES[templateId];
   if (!localeMap) {
-    throw new Error(`Unknown notification template: "${templateId}"`);
+    throw new DomainError("NOTIFICATION_TEMPLATE_UNKNOWN", {
+      details: { templateId },
+    });
   }
 
   // Locale fallback: requested locale → "en".
   const message = localeMap[locale] ?? localeMap["en"];
   if (!message) {
-    throw new Error(
-      `Template "${templateId}" has no definition for locale "${locale}" and no "en" fallback.`,
-    );
+    throw new DomainError("NOTIFICATION_TEMPLATE_LOCALE_MISSING", {
+      details: { templateId, locale },
+    });
   }
 
   const interpolate = (str: string) =>

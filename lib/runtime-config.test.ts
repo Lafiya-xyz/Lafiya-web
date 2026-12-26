@@ -46,9 +46,34 @@ function productionEnv(overrides: EnvOverrides = {}): NodeJS.ProcessEnv {
     CHW_PROTOCOL_INTENT_SIGNING_KEY: "managed-signing-key-reference",
     SENTRY_ENABLED: "true",
     SENTRY_DSN: "https://public@example.ingest.sentry.io/1",
+    PUBLIC_ORIGINS: "https://lafiya.xyz",
     ...overrides,
   });
 }
+
+describe("PUBLIC_ORIGINS startup validation (issue #1027)", () => {
+  it("fails startup in production when PUBLIC_ORIGINS is missing", () => {
+    expect(() =>
+      getRuntimeConfig(productionEnv({ PUBLIC_ORIGINS: undefined })),
+    ).toThrow(/PUBLIC_ORIGINS_REQUIRED/);
+  });
+
+  it("fails startup when PUBLIC_ORIGINS is malformed", () => {
+    expect(() =>
+      getRuntimeConfig(baseEnv({ PUBLIC_ORIGINS: "http://lafiya.xyz" })),
+    ).toThrow(/PUBLIC_ORIGINS_INVALID/);
+  });
+
+  it("exposes the allowlist with the primary origin first", () => {
+    const config = getRuntimeConfig(
+      productionEnv({ PUBLIC_ORIGINS: "https://lafiya.xyz,https://staging.lafiya.xyz" }),
+    );
+    expect(config.publicOrigins).toEqual([
+      "https://lafiya.xyz",
+      "https://staging.lafiya.xyz",
+    ]);
+  });
+});
 
 describe("country packs (#969)", () => {
   it("defaults to the Nigeria pack when no country is configured", () => {
@@ -527,5 +552,37 @@ describe("verifyRpcHostResolution (#525)", () => {
     await expect(verifyRpcHostResolution(productionEnv(), lookup)).rejects.toThrow(
       "RPC_URL_UNRESOLVABLE",
     );
+  });
+});
+
+describe("canonical origins (#1027)", () => {
+  it("fails startup in production when PUBLIC_ORIGINS is missing", () => {
+    expect(() => getRuntimeConfig(productionEnv())).toThrow(
+      "PUBLIC_ORIGINS_REQUIRED",
+    );
+  });
+
+  it("fails startup when PUBLIC_ORIGINS uses a non-https scheme in production", () => {
+    expect(() =>
+      getRuntimeConfig(productionEnv({ PUBLIC_ORIGINS: "http://lafiya.xyz" })),
+    ).toThrow("PUBLIC_ORIGINS_INSECURE_SCHEME");
+  });
+
+  it("fails startup on a malformed PUBLIC_ORIGINS entry", () => {
+    expect(() =>
+      getRuntimeConfig(baseEnv({ PUBLIC_ORIGINS: "https://lafiya.xyz/path" })),
+    ).toThrow("PUBLIC_ORIGINS_INVALID");
+  });
+
+  it("exposes the primary origin first in production", () => {
+    const config = getRuntimeConfig(
+      productionEnv({
+        PUBLIC_ORIGINS: "https://lafiya.xyz,https://www.lafiya.xyz",
+      }),
+    );
+    expect(config.publicOrigins).toEqual([
+      "https://lafiya.xyz",
+      "https://www.lafiya.xyz",
+    ]);
   });
 });

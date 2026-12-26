@@ -14,11 +14,15 @@
     },
     {
       "path": "/api/outbox/dispatch",
-      "schedule": "* * * * *"
+      "schedule": "*/5 * * * *"
     },
     {
       "path": "/api/internal/bulk-export",
       "schedule": "* * * * *"
+    },
+    {
+      "path": "/api/internal/retention-purge",
+      "schedule": "23 4 * * *"
     }
   ],
   "functions": {
@@ -36,6 +40,9 @@
     },
     "app/api/internal/bulk-export/route.ts": {
       "maxDuration": 300
+    },
+    "app/api/internal/retention-purge/route.ts": {
+      "maxDuration": 60
     }
   }
 }

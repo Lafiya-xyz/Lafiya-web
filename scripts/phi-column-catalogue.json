@@ -1,0 +1,17 @@
+{
+  "$comment": "PHI column catalogue for scripts/check-phi-column-readers.mjs (issue #1044). Each PHI column on public.profiles lists the camelCase properties lib/phi/index.ts uses to read it. Allowlist entries keep a column deliberately even with no reader; they must carry a justification and an expiry date (YYYY-MM-DD) after which the column is reported again.",
+  "table": "profiles",
+  "phiColumns": [
+    { "column": "name", "tsProperties": ["fullName", "displayName"] },
+    { "column": "date_of_birth", "tsProperties": ["dateOfBirth"] },
+    { "column": "photo_url", "tsProperties": [] },
+    { "column": "language", "tsProperties": [] },
+    { "column": "blood_group", "tsProperties": ["bloodType"] },
+    { "column": "genotype", "tsProperties": [] },
+    { "column": "allergies", "tsProperties": ["allergies"] },
+    { "column": "medications", "tsProperties": ["medications"] },
+    { "column": "chronic_conditions", "tsProperties": ["conditions"] },
+    { "column": "emergency_contacts", "tsProperties": ["emergencyContactName", "emergencyContactPhone"] }
+  ],
+  "allowlist": []
+}

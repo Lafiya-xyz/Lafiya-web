@@ -5,6 +5,11 @@ import { BlockList, isIP } from "node:net";
 
 import { z } from "zod";
 
+import {
+  parsePublicOrigins,
+  resolvePublicOrigins,
+} from "./url/public-origins";
+
 const MAINNET_NETWORK_PASSPHRASE =
   "Public Global Stellar Network ; September 2015";
 
@@ -202,7 +207,6 @@ export function resolveCountryPack(
   }
   return pack;
 }
-=======
 
 const deploymentSchema = z.enum([
   "development",
@@ -281,6 +285,12 @@ const rawServerEnvSchema = z.object({
       typeof value === "string" && value.trim() === "" ? undefined : value,
     z.string().min(32).optional(),
   ),
+  // Issue #1046: keys the pairwise subject ids sent to partners on erasure.
+  PARTNER_SUBJECT_ID_SECRET: z.preprocess(
+    (value) =>
+      typeof value === "string" && value.trim() === "" ? undefined : value,
+    z.string().min(32).optional(),
+  ),
   CHW_PROTOCOL_EPOCH_ID: optionalString,
   CHW_PROTOCOL_INTENT_SIGNING_KEY: optionalString,
   // Issue #940: keyed-hash pepper for verify-only NIN checks. The raw NIN is
@@ -335,6 +345,10 @@ const rawServerEnvSchema = z.object({
   // Issue #969: which country pack this deployment loads by default. An
   // organization-level override takes precedence (see resolveCountryPack).
   LAFIYA_COUNTRY_PACK: optionalString,
+  // Issue #1027: canonical origins for absolute URLs (card links, QR codes,
+  // passes, emails). Comma-separated; the first entry is the primary origin.
+  // Required in production. Request Host headers may only select among these.
+  PUBLIC_ORIGINS: optionalString,
 });
 
 export type DeploymentEnvironment = z.infer<typeof deploymentSchema>;
@@ -431,6 +445,8 @@ export type RuntimeConfig = {
    * sender IDs, clinical defaults, ID types and currency from here.
    */
   countryPack: CountryPack;
+  /** Issue #1027: allowlisted canonical origins; the first is the primary. */
+  publicOrigins: string[];
   database: {
     /** Transaction-mode pooler URL for runtime/serverless access. */
     poolerUrl?: string;
@@ -581,6 +597,7 @@ export function getRuntimeConfig(
     ATTESTATION_CACHE_TTL_SECONDS: env.ATTESTATION_CACHE_TTL_SECONDS,
     ATTESTATION_APPROVED_WASM_HASHES: env.ATTESTATION_APPROVED_WASM_HASHES,
     ACCOUNT_LINKAGE_HMAC_SECRET: env.ACCOUNT_LINKAGE_HMAC_SECRET,
+    PARTNER_SUBJECT_ID_SECRET: env.PARTNER_SUBJECT_ID_SECRET,
     CHW_PROTOCOL_EPOCH_ID: env.CHW_PROTOCOL_EPOCH_ID,
     CHW_PROTOCOL_INTENT_SIGNING_KEY: env.CHW_PROTOCOL_INTENT_SIGNING_KEY,
     NIN_VERIFICATION_HMAC_SECRET: env.NIN_VERIFICATION_HMAC_SECRET,
@@ -605,6 +622,7 @@ export function getRuntimeConfig(
     TRUSTED_PROXY_HOPS: env.TRUSTED_PROXY_HOPS,
     CLIENT_IP_HEADER: env.CLIENT_IP_HEADER,
     LAFIYA_COUNTRY_PACK: env.LAFIYA_COUNTRY_PACK,
+    PUBLIC_ORIGINS: env.PUBLIC_ORIGINS,
   });
   if (!parsed.success) {
     const missingOrInvalid = [
@@ -648,7 +666,27 @@ export function getRuntimeConfig(
         config.VAPID_SUBJECT,
     );
 
+  // Issue #1027: production must pin its canonical origins; a missing
+  // allowlist would leave absolute URLs derived from request headers.
+  let configuredOrigins: string[];
+  try {
+    configuredOrigins = resolvePublicOrigins(env);
+  } catch (error) {
+    throw new RuntimeConfigError(
+      "PUBLIC_ORIGINS_INVALID",
+      error instanceof PublicOriginsError ? error.message : undefined,
+    );
+  }
+  if (isProductionDeployment(env)) {
+    requireConfigured(configuredOrigins.length > 0, "PUBLIC_ORIGINS_REQUIRED");
+    requireConfigured(
+      configuredOrigins.every((origin) => origin.startsWith("https://")),
+      "PUBLIC_ORIGINS_INSECURE_SCHEME",
+    );
+  }
+
   if (isProduction) {
+    requireConfigured(config.PUBLIC_ORIGINS, "PUBLIC_ORIGINS_REQUIRED");
     requireConfigured(attestationMode === "live", "PRODUCTION_MOCK_FORBIDDEN");
     requireConfigured(
       env.LAFIYA_DEPLOYMENT_ENV,
@@ -675,6 +713,18 @@ export function getRuntimeConfig(
     !webPushPartiallyConfigured,
     "WEB_PUSH_CONFIG_INCOMPLETE",
   );
+
+  let publicOrigins: string[];
+  try {
+    publicOrigins = config.PUBLIC_ORIGINS
+      ? parsePublicOrigins(config.PUBLIC_ORIGINS)
+      : resolvePublicOrigins(env);
+  } catch (error) {
+    throw new RuntimeConfigError(
+      "PUBLIC_ORIGINS_INVALID",
+      `${(error as Error).message} (check PUBLIC_ORIGINS)`,
+    );
+  }
 
   if (isProduction) {
     requireConfigured(
@@ -796,6 +846,7 @@ export function getRuntimeConfig(
   sorobanCompat: { network: config.SOROBAN_COMPAT_NETWORK },
     sentry: { enabled: config.SENTRY_ENABLED },
     countryPack,
+    publicOrigins,
     database: {
       poolerUrl: config.DATABASE_URL,
       directUrl: config.DIRECT_URL,
