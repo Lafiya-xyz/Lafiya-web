@@ -48,6 +48,38 @@ describe("proxy headers for /card/[id]", () => {
     );
   });
 
+  it("answers 421 Misdirected Request in production for a foreign Host (issue #1027)", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("PUBLIC_ORIGINS", "https://lafiya.xyz");
+    try {
+      const request = new NextRequest("https://evil.example/profile", {
+        headers: { host: "evil.example" },
+      });
+
+      const response = await proxy(request);
+
+      expect(response.status).toBe(421);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("serves an allowlisted Host in production", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("PUBLIC_ORIGINS", "https://lafiya.xyz");
+    try {
+      const request = new NextRequest("https://lafiya.xyz/", {
+        headers: { host: "lafiya.xyz" },
+      });
+
+      const response = await proxy(request);
+
+      expect(response.status).not.toBe(421);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("does not apply the bearer-URL header set to unrelated routes", async () => {
     const request = new NextRequest("http://localhost:3000/");
 

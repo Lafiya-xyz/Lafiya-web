@@ -38,6 +38,19 @@ function getAdminRoles(user: { app_metadata?: Record<string, unknown> } | null) 
 }
 
 export async function proxy(request: NextRequest) {
+  // Issue #1027: in production, only serve requests addressed to an origin we
+  // were configured to generate links for. A foreign Host is a misdirected
+  // request, so refuse it before any session work or link generation.
+  if (process.env.NODE_ENV === "production") {
+    const host = request.headers.get("host")?.trim().toLowerCase();
+    const allowedHosts = resolvePublicOrigins(process.env).map(
+      (origin) => new URL(origin).host.toLowerCase(),
+    );
+    if (!host || !allowedHosts.includes(host)) {
+      return new NextResponse(null, { status: 421 });
+    }
+  }
+
   // Issue #520: this is a high-frequency, unauthenticated, browser-fired
   // endpoint -- it must never wait on (or be redirected by) the session
   // check below, so it is excluded from the whole auth pipeline, not just
