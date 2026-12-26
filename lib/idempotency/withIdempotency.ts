@@ -107,17 +107,20 @@ export async function withIdempotency<T extends Record<string, unknown>>(
   const requestHash = computeRequestHash(formData, excludeFields);
   const admin = createAdminClient();
 
-  let insertResult: { duplicate: boolean; response: Record<string, unknown> } | null =
-    null;
+  type ClaimResult =
+    | { outcome: "claimed"; claim_token: string }
+    | { outcome: "replay"; response: Record<string, unknown> }
+    | { outcome: "in_progress" };
+
+  let claim: ClaimResult | null = null;
 
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    const { data, error } = await (admin as any).rpc("insert_or_fetch_idempotency_key", {
+    const { data, error } = await (admin as any).rpc("claim_idempotency_key", {
       p_user_id: user.id,
       p_key: rawKey,
       p_action: action,
       p_request_hash: requestHash,
-      p_response: null,
     });
 
     if (error) {
@@ -126,34 +129,68 @@ export async function withIdempotency<T extends Record<string, unknown>>(
           error: "This action was already submitted with different data. Please reload the page.",
         } as unknown as T;
       }
+      if (error.message?.includes("IDEMPOTENCY_ACTION_MISMATCH")) {
+        return {
+          error: "This action was already submitted for a different operation. Please reload the page.",
+        } as unknown as T;
+      }
       // DB error — log and fall through to run the action without idempotency.
-      logError("idempotency: insert_or_fetch failed — running without protection", error, {
+      logError("idempotency: claim failed — running without protection", error, {
         action,
       });
       return fn();
     }
 
-    insertResult = data as { duplicate: boolean; response: Record<string, unknown> };
+    claim = data as ClaimResult;
   } catch (err) {
     logError("idempotency: unexpected error — running without protection", err, { action });
     return fn();
   }
 
-  // Duplicate — replay the stored response.
-  if (insertResult?.duplicate) {
-    return insertResult.response as T;
+  // Duplicate after success — replay the stored response.
+  if (claim?.outcome === "replay") {
+    return claim.response as T;
+  }
+
+  // Another caller holds a live claim — do not run the action body.
+  if (claim?.outcome === "in_progress") {
+    return {
+      error: "This action is already in progress. Please wait a moment and try again.",
+    } as unknown as T;
+  }
+
+  const claimToken = claim?.claim_token;
+  if (!claimToken) {
+    return fn();
   }
 
   // First occurrence — run the action and persist the result.
-  const result = await fn();
+  let result: T;
+  try {
+    result = await fn();
+  } catch (err) {
+    try {
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      await (admin as any).rpc("complete_idempotency_key", {
+        p_user_id: user.id,
+        p_key: rawKey,
+        p_claim_token: claimToken,
+        p_status: "failed",
+        p_response: {},
+      });
+    } catch (completeErr) {
+      logError("idempotency: failed to record failure", completeErr, { action });
+    }
+    throw err;
+  }
 
   try {
     // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    await (admin as any).rpc("insert_or_fetch_idempotency_key", {
+    await (admin as any).rpc("complete_idempotency_key", {
       p_user_id: user.id,
       p_key: rawKey,
-      p_action: action,
-      p_request_hash: requestHash,
+      p_claim_token: claimToken,
+      p_status: "succeeded",
       p_response: result,
     });
   } catch (err) {
