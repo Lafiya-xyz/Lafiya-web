@@ -19,6 +19,28 @@ import {
   buildConflictObservation,
 } from "./ledger-awareness";
 
+export interface AccrualEntry {
+  id: string;
+  chwAddress: string;
+  amountStroops: bigint;
+  earnedAt: Date;
+  settledByPayoutId: string | null;
+  settledAt: Date | null;
+}
+
+export interface PayoutAccrualLink {
+  payoutId: string;
+  accrualEntryId: string;
+  amountStroops: bigint;
+}
+
+export interface PayoutThresholdConfig {
+  rateCardVersion: string;
+  minPayoutStroops: bigint;
+  maxAccrualAgeSeconds: number;
+  anchorMinimumOverrides: Record<string, bigint>;
+}
+
 function assertNoError(
   error: { message: string } | null,
   operation: string,
