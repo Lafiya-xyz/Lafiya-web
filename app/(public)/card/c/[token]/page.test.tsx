@@ -22,8 +22,16 @@ vi.mock("@/lib/emergency/card-pin-gate", () => ({
 vi.mock("@/lib/stellar/verification-indexer/trust-state", () => ({
   isAttestationTrustDegraded: vi.fn().mockResolvedValue(false),
 }));
+vi.mock("@/lib/emergency/static-fallback", () => ({
+  getStaticFallbackStore: vi.fn(() => null),
+  readStaticFallback: vi.fn(),
+}));
 
 import { getCapabilityPinGate } from "@/lib/emergency/card-pin-gate";
+import {
+  getStaticFallbackStore,
+  readStaticFallback,
+} from "@/lib/emergency/static-fallback";
 import { createClient } from "@/lib/supabase/server";
 import CapabilityCardPage from "./page";
 
@@ -97,6 +105,59 @@ describe("CapabilityCardPage", () => {
     expect(
       view.getByLabelText("6-digit PIN printed on the card"),
     ).toBeInTheDocument();
+  });
+
+  it("renders a first-time scan from the backup copy, labelled with its age, when Postgres is unreachable (issue #1024)", async () => {
+    mockRpc({ data: null, error: { message: "connection refused" } });
+    vi.mocked(getStaticFallbackStore).mockReturnValueOnce({
+      get: vi.fn(),
+      put: vi.fn(),
+    });
+    vi.mocked(readStaticFallback).mockResolvedValueOnce({
+      status: "served",
+      record: {
+        storedAt: "2026-08-21T12:00:00.000Z",
+        authorizationExpiresAt: "2026-12-31T12:00:00.000Z",
+        card: { ...fixtureResolution, trust_state: "unavailable" } as never,
+      },
+    });
+
+    render(
+      await CapabilityCardPage({
+        params: Promise.resolve({ token: VALID_TOKEN }),
+      }),
+    );
+
+    expect(screen.getByRole("status").textContent).toContain(
+      "Served from backup copy, as of",
+    );
+    expect(screen.getByText("Amina Yusuf")).toBeInTheDocument();
+  });
+
+  it("stays unavailable when Postgres is unreachable and there is no backup copy", async () => {
+    mockRpc({ data: null, error: { message: "connection refused" } });
+    vi.mocked(getStaticFallbackStore).mockReturnValueOnce(null);
+
+    await expect(
+      CapabilityCardPage({ params: Promise.resolve({ token: VALID_TOKEN }) }),
+    ).rejects.toThrow("UNAVAILABLE");
+  });
+
+  it("never serves a revoked backup copy when Postgres is unreachable", async () => {
+    mockRpc({ data: null, error: { message: "connection refused" } });
+    vi.mocked(getStaticFallbackStore).mockReturnValueOnce({
+      get: vi.fn(),
+      put: vi.fn(),
+    });
+    vi.mocked(readStaticFallback).mockResolvedValueOnce({ status: "revoked" });
+
+    const jsx = await CapabilityCardPage({
+      params: Promise.resolve({ token: VALID_TOKEN }),
+    });
+    render(jsx);
+
+    expect(screen.queryByText("Amina Yusuf")).not.toBeInTheDocument();
+    expect(screen.queryByRole("status")).not.toBeInTheDocument();
   });
 
   it("calls notFound for a malformed token without querying the database", async () => {

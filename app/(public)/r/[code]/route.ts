@@ -1,5 +1,5 @@
 /**
- * Short-link redirect prototype (issue #627, ADR-004).
+ * Short-link redirect prototype (issue #627, ADR-0006).
  *
  * GET /r/<code>
  *

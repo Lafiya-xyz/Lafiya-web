@@ -4,7 +4,7 @@
 // rendered HTML. Offline presentation therefore cannot accidentally inherit a
 // live-looking verification badge, stale scripts, or an old route layout.
 // Envelopes are AES-GCM encrypted under a key derived from the card URL's
-// secret segment and stored under an opaque hashed key (issue #630, ADR-004).
+// secret segment and stored under an opaque hashed key (issue #630, ADR-0007).
 //
 // Worker integrity (issue #967): the worker reports its build-manifest
 // version/hash to clients so the page can detect an unexpected replacement.
