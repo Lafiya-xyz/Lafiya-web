@@ -48,6 +48,7 @@
     "check:adrs": "node scripts/check-adr-template.mjs",
     "linddun:check": "node scripts/check-linddun.mjs",
     "docs:snippets": "node scripts/run-doc-snippets.mjs",
+    "errors:docs": "node scripts/generate-errors-doc.ts",
     "bundle:check": "node scripts/check-bundle-size.mjs",
     "perf:capacity": "node perf/capacity-model.mjs",
     "perf:lab": "node scripts/perf-lab.mjs",

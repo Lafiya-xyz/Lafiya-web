@@ -2,6 +2,8 @@ import "server-only";
 
 import { createHash, randomBytes } from "node:crypto";
 
+import { DomainError } from "@/lib/errors/domain-error";
+
 export const CAPABILITY_PREFIX = "lafiya_e1_";
 export const CAPABILITY_TOKEN_PATTERN = /^lafiya_e1_[A-Za-z0-9_-]{43}$/;
 
@@ -20,7 +22,7 @@ export function isCapabilityToken(value: string): boolean {
 /** Only this one-way digest is persisted or sent to Postgres. */
 export function digestCapability(rawCapability: string): string {
   if (!isCapabilityToken(rawCapability)) {
-    throw new Error("INVALID_CAPABILITY");
+    throw new DomainError("INVALID_CAPABILITY");
   }
   return createHash("sha256").update(rawCapability).digest("hex");
 }

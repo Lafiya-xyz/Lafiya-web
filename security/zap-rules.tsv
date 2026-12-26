@@ -1,0 +1,39 @@
+# OWASP ZAP rules baseline for the authenticated DAST scans (.github/workflows/dast.yml).
+# Format: <pluginId><TAB><IGNORE|WARN|FAIL><TAB>(<name>). Lines starting with # are comments.
+# Gate: any FAIL finding fails the PR or nightly run. WARN is reported only.
+# Alerts with no entry here default to FAIL at High risk and WARN otherwise.
+# Changing a decision is a security-review change; justify it in the commit message.
+
+# --- Session cookies: FAIL. Patient sessions must not be readable from JS, sent
+# --- over plaintext, or sent cross-site.
+10010	FAIL	(Cookie No HttpOnly Flag)
+10011	FAIL	(Cookie Without Secure Flag)
+10054	FAIL	(Cookie Without SameSite Attribute)
+
+# --- Response hardening: WARN for now. Vercel sets most of these in production;
+# --- preview and staging may differ. Promote to FAIL once they are verified there.
+10020	WARN	(Missing Anti-clickjacking Header)
+10021	WARN	(X-Content-Type-Options Header Missing)
+10035	WARN	(Strict-Transport-Security Header Not Set)
+10038	WARN	(Content Security Policy (CSP) Header Not Set)
+10015	WARN	(Incomplete or No Cache-control Header Set)
+
+# --- Injection and XSS: FAIL. Any reflected, persistent or SQL injection on an
+# --- authenticated page is a release blocker.
+40012	FAIL	(Cross Site Scripting (Reflected))
+40014	FAIL	(Cross Site Scripting (Persistent))
+40018	FAIL	(SQL Injection)
+
+# --- Cross-origin: FAIL. A permissive CORS policy on authenticated responses
+# --- would let another origin read patient data.
+10098	FAIL	(Cross-Domain Misconfiguration)
+
+# --- Informational and accepted noise.
+# Timestamps in responses are not sensitive and are needed for cache debugging.
+10096	IGNORE	(Timestamp Disclosure)
+# Informational fingerprint of the Next.js app. Not a vulnerability.
+10109	IGNORE	(Modern Web Application)
+# Third-party script includes are reviewed under the supply-chain workflow, not here.
+10017	WARN	(Cross-Domain JavaScript Source File Inclusion)
+# Comments in HTML can leak internal notes. Triaged as WARN, reviewed per release.
+10027	WARN	(Information Disclosure - Suspicious Comments)

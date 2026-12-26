@@ -86,6 +86,16 @@ export async function POST(request: Request) {
     );
   }
 
+  // Issue #1030: PDF rendering is CPU-heavy, so it draws on the account's
+  // cost-weighted budget rather than only the per-request limit.
+  const limit = await consumeOperationCost(
+    format === "large-print" ? "card-pdf-large-print" : "card-pdf",
+    user.id,
+  );
+  if (!limit.allowed) {
+    return costBudgetDenied(limit);
+  }
+
   try {
     const { card, cardUrl, cardPin } = parsed.data;
     // Issue #1072: load the PDF builder lazily so the PDF dependency is only

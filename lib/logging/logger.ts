@@ -1,5 +1,7 @@
 import * as Sentry from "@sentry/nextjs";
 
+import { isDomainError } from "../errors/domain-error";
+
 export type LogLevel = "debug" | "info" | "warn" | "error";
 
 // Log level hierarchy: debug < info < warn < error
@@ -81,6 +83,17 @@ export interface ErrorEvent extends LogEventBase {
   event: "error";
 }
 
+/**
+ * Issue #1020: a Server Action was rejected because the caller runs a
+ * previous deployment. Counted per (old, new) build pair; build IDs are
+ * public deploy identifiers, not user data.
+ */
+export interface VersionSkewEvent extends LogEventBase {
+  event: "version_skew";
+  from_build_id: string;
+  to_build_id: string;
+}
+
 export type LogEvent =
   | CardViewEvent
   | CardCreateEvent
@@ -88,7 +101,8 @@ export type LogEvent =
   | AuthEvent
   | ApiRequestEvent
   | JobRunEvent
-  | ErrorEvent;
+  | ErrorEvent
+  | VersionSkewEvent;
 
 export type LogEventName = LogEvent["event"];
 
@@ -422,7 +436,13 @@ export function logError(
         }
         // Never send the original error to telemetry. Database/provider error
         // messages may interpolate identifiers which are not safe to retain.
-        Sentry.captureException(new Error(redactString(error.message)));
+        const telemetryError = new Error(redactString(error.message));
+        if (isDomainError(error)) {
+          // Domain errors are grouped by their stable catalogue code (#1021).
+          telemetryError.name = error.code;
+          scope.setTag("error.code", error.code);
+        }
+        Sentry.captureException(telemetryError);
       });
     } else if (error) {
       Sentry.captureMessage(redactString(message), {

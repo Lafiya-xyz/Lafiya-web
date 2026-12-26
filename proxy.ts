@@ -6,6 +6,7 @@ import {
 } from "next/server";
 
 import { clientEnv } from "@/lib/env";
+import { logEvent, type RouteClass } from "@/lib/logging/logger";
 import {
   checkSessionLifetime,
   endSessionByPolicy,
@@ -65,6 +66,40 @@ export async function proxy(request: NextRequest) {
   // the redirect logic.
   if (request.nextUrl.pathname === CSP_REPORT_PATH) {
     return NextResponse.next({ request });
+  }
+
+  // Issue #1020: a Server Action from a previous deployment cannot be served
+  // by this build. Reject it with a typed 409 before any auth work, so the
+  // client can reload and keep its input rather than fail opaquely.
+  if (request.headers.has("next-action")) {
+    const skew = detectVersionSkew(
+      request.headers.get(DEPLOYMENT_ID_HEADER) ??
+        request.nextUrl.searchParams.get("dpl"),
+      BUILD_ID,
+    );
+    if (skew) {
+      const { pathname } = request.nextUrl;
+      const isProtected = PROTECTED_PREFIXES.some(
+        (prefix) => pathname === prefix || pathname.startsWith(`${prefix}/`),
+      );
+      const routeClass: RouteClass = isProtected ? "authenticated" : "public";
+      logEvent("warn", {
+        event: "version_skew",
+        route_class: routeClass,
+        outcome: "failure",
+        duration_ms: 0,
+        from_build_id: skew.clientBuildId,
+        to_build_id: skew.serverBuildId,
+      });
+      const body: VersionSkewBody = {
+        error: VERSION_SKEW_ERROR,
+        buildId: skew.serverBuildId,
+      };
+      return NextResponse.json(body, {
+        status: 409,
+        headers: { "Cache-Control": "no-store" },
+      });
+    }
   }
 
   let response = NextResponse.next({ request });

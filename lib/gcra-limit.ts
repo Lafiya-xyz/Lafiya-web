@@ -30,6 +30,14 @@
  * `Retry-After` when the request is denied (issue #939).
  */
 
+import { NextResponse } from "next/server";
+
+import {
+  type CostedOperation,
+  COST_BUDGET_BURST,
+  COST_BUDGET_PERIOD_SECONDS,
+  OPERATION_COST_UNITS,
+} from "@/lib/rate-limit-model";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { logError } from "@/lib/logging/logger";
 

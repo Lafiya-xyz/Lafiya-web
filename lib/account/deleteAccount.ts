@@ -55,10 +55,9 @@ export async function deleteAccountAndData(
     .is("revoked_at", null);
 
   if (revokeError) {
-    throw new Error(
-      `Failed to revoke capability shares: ${revokeError.message}`,
-      { cause: revokeError },
-    );
+    throw new DomainError("ACCOUNT_CAPABILITY_REVOKE_FAILED", {
+      cause: revokeError,
+    });
   }
 
   // 1b. Void wallet passes for those capabilities and drop their device
@@ -77,10 +76,9 @@ export async function deleteAccountAndData(
     .eq("user_id", userId);
 
   if (capabilityListError) {
-    throw new Error(
-      `Failed to list capability shares: ${capabilityListError.message}`,
-      { cause: capabilityListError },
-    );
+    throw new DomainError("ACCOUNT_CAPABILITY_LIST_FAILED", {
+      cause: capabilityListError,
+    });
   }
   await voidWalletPasses((capabilityRows ?? []).map((r) => r.token_digest));
 
@@ -97,9 +95,7 @@ export async function deleteAccountAndData(
       .list(userId, { limit: AVATAR_DELETE_BATCH_SIZE, offset: 0 });
 
     if (listError) {
-      throw new Error(`Failed to list account avatars: ${listError.message}`, {
-        cause: listError,
-      });
+      throw new DomainError("ACCOUNT_AVATAR_LIST_FAILED", { cause: listError });
     }
 
     if (!objects || objects.length === 0) {
@@ -112,10 +108,9 @@ export async function deleteAccountAndData(
       .remove(paths);
 
     if (removeError) {
-      throw new Error(
-        `Failed to remove account avatars: ${removeError.message}`,
-        { cause: removeError },
-      );
+      throw new DomainError("ACCOUNT_AVATAR_REMOVE_FAILED", {
+        cause: removeError,
+      });
     }
   }
 
@@ -126,9 +121,7 @@ export async function deleteAccountAndData(
   const { error: deleteError } = await admin.auth.admin.deleteUser(userId);
 
   if (deleteError) {
-    throw new Error(`Failed to delete account: ${deleteError.message}`, {
-      cause: deleteError,
-    });
+    throw new DomainError("ACCOUNT_AUTH_DELETE_FAILED", { cause: deleteError });
   }
 
   // 4. Crypto-shred last: destroy the per-user DEK so residual ciphertext in

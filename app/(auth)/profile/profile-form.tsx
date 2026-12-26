@@ -13,8 +13,12 @@ import {
 
 import { BLOOD_GROUPS, GENOTYPES } from "@/lib/validation/profile";
 import type { ProfileRow } from "@/lib/supabase/types";
+import {
+  takeResubmitMarker,
+  withVersionSkewRecovery,
+} from "@/lib/version-skew/recovery";
 
-import { upsertProfile } from "./actions";
+import { type ProfileFormState, upsertProfile } from "./actions";
 import { CriticalFieldsBanner } from "./critical-fields-banner";
 import { EmergencyContactsField } from "./emergency-contacts-field";
 import { PhotoUploadField } from "./photo-upload-field";
@@ -129,8 +133,19 @@ export function ProfileForm({
    */
   signedPhotoUrl?: string | null;
 }) {
+  // Issue #1020: a save from a previous deployment is persisted to the
+  // encrypted draft, reloaded once, and resubmitted, so no input is lost.
   const [state, formAction, isPending] = useActionState(
-    upsertProfile,
+    withVersionSkewRecovery<ProfileFormState | undefined>(
+      upsertProfile,
+      async (formData) => {
+        const values: Record<string, string> = {};
+        for (const [name, value] of formData.entries()) {
+          if (typeof value === "string") values[name] = value;
+        }
+        await saveDraft(userId, values);
+      },
+    ),
     undefined,
   );
 
@@ -175,7 +190,9 @@ export function ProfileForm({
   useEffect(() => {
     let cancelled = false;
     loadDraft(userId).then((draft) => {
-      if (cancelled || !draft || !formRef.current) return;
+      if (cancelled) return;
+      const resubmit = takeResubmitMarker();
+      if (!draft || !formRef.current) return;
       for (const [name, value] of Object.entries(draft)) {
         const field = formRef.current.elements.namedItem(name);
         if (

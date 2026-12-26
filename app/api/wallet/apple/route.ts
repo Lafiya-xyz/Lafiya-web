@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { consumeOperationCost, costBudgetDenied } from "@/lib/gcra-limit";
 import { logError } from "@/lib/logging/logger";
 import { createClient } from "@/lib/supabase/server";
 import {
@@ -64,6 +65,12 @@ export async function POST(request: Request) {
         { error: "capabilityUrl (string) is required." },
         { status: 400 },
       );
+    }
+
+    // Issue #1030: pass signing is CPU-heavy, so it draws on the cost budget.
+    const limit = await consumeOperationCost("wallet-apple", user.id);
+    if (!limit.allowed) {
+      return costBudgetDenied(limit);
     }
 
     const pkpass = await generateApplePass(capabilityUrl);
