@@ -148,3 +148,95 @@ variable "app_secrets" {
   sensitive   = true
   default     = {}
 }
+
+# ---------------------------------------------------------------------------
+# Edge firewall (issue #1042). See infra/terraform/edge-firewall.tf and
+# docs/operations/edge-firewall.md.
+# ---------------------------------------------------------------------------
+
+variable "edge_rule_modes" {
+  description = "Rollout mode per edge rule: log (shadow) or enforce. Promote to enforce only after 7 days of shadow data."
+  type        = map(string)
+  default = {
+    auth_geo_challenge = "log"
+    card_ip_rate_limit = "log"
+    sms_asn_block      = "log"
+    managed_ruleset    = "log"
+  }
+
+  validation {
+    condition     = alltrue([for mode in values(var.edge_rule_modes) : contains(["log", "enforce"], mode)])
+    error_message = "Each edge_rule_modes value must be log or enforce."
+  }
+}
+
+variable "edge_rule_shadow_started_at" {
+  description = "RFC 3339 time each rule first ran in log mode, keyed like edge_rule_modes. Epoch means not started."
+  type        = map(string)
+  default = {
+    auth_geo_challenge = "1970-01-01T00:00:00Z"
+    card_ip_rate_limit = "1970-01-01T00:00:00Z"
+    sms_asn_block      = "1970-01-01T00:00:00Z"
+    managed_ruleset    = "1970-01-01T00:00:00Z"
+  }
+}
+
+variable "edge_rule_promoted_at" {
+  description = "RFC 3339 time a reviewer approved promoting each rule to enforce, keyed like edge_rule_modes. Must be at least 7 days after the shadow start."
+  type        = map(string)
+  default = {
+    auth_geo_challenge = "1970-01-01T00:00:00Z"
+    card_ip_rate_limit = "1970-01-01T00:00:00Z"
+    sms_asn_block      = "1970-01-01T00:00:00Z"
+    managed_ruleset    = "1970-01-01T00:00:00Z"
+  }
+}
+
+variable "edge_break_glass" {
+  description = "Incident kill switch: true disables every edge firewall rule on apply. See the break-glass section of docs/operations/edge-firewall.md."
+  type        = bool
+  default     = false
+}
+
+variable "edge_auth_paths" {
+  description = "Auth endpoints that receive the geo-aware challenge."
+  type        = list(string)
+  default     = ["/signin", "/signup"]
+}
+
+variable "edge_auth_allowed_countries" {
+  description = "ISO 3166-1 alpha-2 countries that skip the auth challenge (unless the threat score is high). Confirm the list with product before enforcing."
+  type        = list(string)
+  default     = ["NG", "GB", "US"]
+}
+
+variable "edge_auth_threat_score" {
+  description = "Cloudflare threat score above which auth requests are challenged regardless of country."
+  type        = number
+  default     = 14
+}
+
+variable "edge_sms_paths" {
+  description = "Routes that trigger an SMS (phone OTP) and receive the known-bad ASN block."
+  type        = list(string)
+  default     = ["/signin", "/signup"]
+}
+
+variable "edge_sms_blocked_asns" {
+  description = "Known-bad autonomous system numbers blocked on SMS-triggering routes. Empty disables the rule."
+  type        = list(number)
+  default     = []
+}
+
+variable "edge_card_requests_per_minute" {
+  description = "Per-IP ceiling on /card/* per 60 seconds. Keep well above legitimate responder bursts; tune from shadow data."
+  type        = number
+  default     = 300
+}
+
+variable "edge_logpush_destination" {
+  description = "Logpush destination URL for firewall_events (includes credentials). Supplied from CI secrets; empty disables the job."
+  type        = string
+  sensitive   = true
+  default     = ""
+}

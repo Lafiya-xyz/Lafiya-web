@@ -75,6 +75,13 @@
       "owner": "payouts owner",
       "runbook": "docs/chw-payout-indexer.md",
       "source": "lib/stellar/payout-indexer/reconciliation.ts"
+    },
+    {
+      "id": "edge_firewall_match_spike",
+      "severity": "warn",
+      "owner": "on-call platform",
+      "runbook": "docs/operations/edge-firewall.md#alert-edge-firewall-match-spike",
+      "source": "Cloudflare firewall_events Logpush: per-rule match count, 5-min windows vs 7-day baseline (issue #1042)"
     }
   ]
 }

@@ -77,6 +77,7 @@
     { "alert": "public_card_p95_latency", "service": "public-card" },
     { "alert": "error_budget_burn_rate", "service": "public-card" },
     { "alert": "readiness_failure", "service": "public-card" },
+    { "alert": "edge_firewall_match_spike", "service": "public-card" },
     { "alert": "attestation_decision_freshness", "service": "attestation" },
     { "alert": "attestation_governance_unapproved_upgrade", "service": "attestation" },
     { "alert": "attestation_governance_admin_transferred", "service": "attestation" },
