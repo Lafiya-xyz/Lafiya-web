@@ -247,47 +247,47 @@ registerEventCatalogEntry({
 });
 
 /**
- * partner_api_key:key_revoked
+ * patient_deceased:status_changed (issue #1116)
  *
- * Written by `revoke_partner_api_key_leaked` when a secret scanner reports a
- * partner key. Carries only the key id, partner id and visible prefix; the
- * secret itself is never stored or emitted.
+ * Emitted when a deceased-status workflow is initiated or reversed. Carries
+ * only opaque identifiers — never PHI, names, or capability tokens.
  */
-const partnerKeyRevokedV1Schema = z.object({
+const patientDeceasedV1Schema = z.object({
   schema_version: z.literal(1),
-  key_id: z.string().uuid(),
-  partner_id: z.string().min(1),
-  key_prefix: z.string().min(1),
-  reason: z.literal("leaked_report"),
+  card_public_id: z.string().min(1),
+  workflow_id: z.string().uuid(),
+  action: z.enum(["initiated", "reversed"]),
 });
 
+export type PatientDeceasedV1 = z.infer<typeof patientDeceasedV1Schema>;
+export type PatientDeceasedPayload = PatientDeceasedV1;
+
 registerOutboxSchema({
-  key: "partner_api_key:key_revoked",
+  key: "patient_deceased:status_changed",
   currentVersion: 1,
-  versions: [{ version: 1, schema: partnerKeyRevokedV1Schema }],
+  versions: [{ version: 1, schema: patientDeceasedV1Schema }],
 });
 
 registerEventCatalogEntry({
-  key: "partner_api_key:key_revoked",
-  channel: "partner_api_key/key_revoked",
+  key: "patient_deceased:status_changed",
+  channel: "patient_deceased/status_changed",
   summary:
-    "Emitted when a partner API key is revoked after a secret-scanning leak report; carries identifiers only.",
+    "Emitted when a deceased-status workflow is initiated or reversed; carries only opaque identifiers.",
   producer: {
-    id: "partner-secret-scanning",
-    description: "Secret-scanning partner endpoint (revocation RPC).",
+    id: "deceased-workflow",
+    description: "Deceased-status workflow write path (outbox producer).",
   },
   consumers: [
     {
       id: "outbox-dispatcher",
-      description: "Delivers the notice to the partner console.",
+      description: "Delivers the event to downstream handlers.",
     },
   ],
   classification: {
     schema_version: "public",
-    key_id: "internal",
-    partner_id: "internal",
-    key_prefix: "internal",
-    reason: "public",
+    card_public_id: "internal",
+    workflow_id: "internal",
+    action: "public",
   },
 });
 

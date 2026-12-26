@@ -17,6 +17,7 @@
  */
 
 import { db } from '@/lib/db';
+import { createAdminClient } from '@/lib/supabase/admin';
 
 /* -------------------------------------------------------------------------- */
 /* Shared types                                                               */
@@ -321,5 +322,137 @@ export async function getChwVerificationView(
     criticalMedications: toStringArray(row.criticalMedications),
     issuedAt: pass.issuedAt,
     expiresAt: pass.expiresAt,
+  };
+}
+
+/* -------------------------------------------------------------------------- */
+/* Historical emergency card (issue #1025)                                    */
+/* -------------------------------------------------------------------------- */
+
+/** Operators allowed to reconstruct a past card. Audited by the caller. */
+export const AS_OF_OPERATOR_ROLES = ['admin'] as const;
+
+export interface AsOfAccess {
+  operatorId: string;
+  role: string;
+  /** Incident or ticket that justifies reading historical PHI. */
+  reason: string;
+}
+
+export interface EmergencyCardAsOf {
+  subjectId: string;
+  validAt: string;
+  recordedAt: string;
+  revisionId: string;
+  revisionNumber: number;
+  lifecycleState: string;
+  renderTemplateId: string;
+  disclosurePolicy: Record<string, unknown>;
+  envelope: EmergencyEnvelope;
+}
+
+export class PhiAccessDeniedError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'PhiAccessDeniedError';
+  }
+}
+
+/** Shape of a row returned by public.record_revision_as_of(). */
+export interface RecordRevisionRow {
+  id: string;
+  user_id: string;
+  revision_number: number;
+  lifecycle_state: string;
+  emergency_data: Record<string, unknown>;
+  disclosure_policy: Record<string, unknown>;
+  render_template_id: string;
+  valid_from: string;
+  recorded_at: string;
+}
+
+export interface AsOfRpcClient {
+  rpc(
+    fn: 'record_revision_as_of',
+    args: { p_user_id: string; p_valid_at: string; p_recorded_at: string },
+  ): PromiseLike<{ data: RecordRevisionRow | RecordRevisionRow[] | null; error: { message: string } | null }>;
+}
+
+function asStringArray(value: unknown): string[] {
+  return Array.isArray(value) ? value.filter((v): v is string => typeof v === 'string') : [];
+}
+
+function asStringOrNull(value: unknown): string | null {
+  return typeof value === 'string' && value !== '' ? value : null;
+}
+
+/**
+ * Maps a stored revision snapshot to the envelope shape. Pure, so the same
+ * mapping can be checked against the live projection in tests.
+ */
+export function envelopeFromRevisionData(
+  subjectId: string,
+  data: Record<string, unknown>,
+  updatedAt: string | null,
+): EmergencyEnvelope {
+  const contacts = Array.isArray(data.emergency_contacts) ? data.emergency_contacts : [];
+  const first = (contacts[0] ?? {}) as Record<string, unknown>;
+  return {
+    subjectId,
+    fullName: asStringOrNull(data.name),
+    dateOfBirth: asStringOrNull(data.date_of_birth),
+    bloodType: asStringOrNull(data.blood_group),
+    allergies: asStringArray(data.allergies),
+    criticalMedications: asStringArray(data.medications),
+    emergencyContactName: asStringOrNull(first.name),
+    emergencyContactPhone: asStringOrNull(first.phone),
+    updatedAt,
+  };
+}
+
+/**
+ * Emergency card as it stood at `validAt` (clinical truth) as recorded by
+ * `recordedAt` (what the system believed then). Only audited operator roles
+ * may call it; the caller writes the audit event.
+ * Returns null when no revision covers both instants.
+ */
+export async function getEmergencyEnvelopeAsOf(
+  subjectId: string,
+  asOf: { validAt: string; recordedAt: string },
+  access: AsOfAccess,
+  client?: AsOfRpcClient,
+): Promise<EmergencyCardAsOf | null> {
+  if (!(AS_OF_OPERATOR_ROLES as readonly string[]).includes(access.role)) {
+    throw new PhiAccessDeniedError('operator role is not permitted to read historical cards');
+  }
+  if (access.reason.trim() === '') {
+    throw new PhiAccessDeniedError('a reason is required to read historical cards');
+  }
+  if (Number.isNaN(Date.parse(asOf.validAt)) || Number.isNaN(Date.parse(asOf.recordedAt))) {
+    throw new RangeError('validAt and recordedAt must be ISO-8601 timestamps');
+  }
+
+  const rpc: AsOfRpcClient =
+    client ?? (createAdminClient({ purpose: 'card-as-of' }) as unknown as AsOfRpcClient);
+  const { data, error } = await rpc.rpc('record_revision_as_of', {
+    p_user_id: subjectId,
+    p_valid_at: asOf.validAt,
+    p_recorded_at: asOf.recordedAt,
+  });
+  if (error) throw new Error(error.message);
+
+  const row = Array.isArray(data) ? (data[0] ?? null) : data;
+  if (!row) return null;
+
+  return {
+    subjectId,
+    validAt: asOf.validAt,
+    recordedAt: asOf.recordedAt,
+    revisionId: row.id,
+    revisionNumber: row.revision_number,
+    lifecycleState: row.lifecycle_state,
+    renderTemplateId: row.render_template_id,
+    disclosurePolicy: row.disclosure_policy,
+    envelope: envelopeFromRevisionData(subjectId, row.emergency_data, row.recorded_at),
   };
 }

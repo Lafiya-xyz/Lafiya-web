@@ -93,3 +93,139 @@ export function addStroops(a: Stroops, b: Stroops): Stroops {
 export function subtractStroops(a: Stroops, b: Stroops): Stroops {
   return stroops(a - b);
 }
+
+/** A single accrued earning entry in a CHW's liability account. */
+export interface AccrualEntry {
+  /** Stable identifier of the ledger entry. */
+  id: string;
+  /** Exact amount accrued, in stroops. */
+  amount: Stroops;
+  /** When the entry was recorded, as a Unix timestamp in seconds. */
+  earnedAt: number;
+}
+
+/** Result of evaluating which accrual entries may be released now. */
+export interface ReleasableBalance {
+  /** Sum of the eligible entries, in stroops. */
+  amount: Stroops;
+  /** IDs of the entries that are eligible for release. */
+  entryIds: string[];
+  /** True when release is triggered by the threshold being crossed. */
+  thresholdReached: boolean;
+  /** True when release is triggered by the maximum accrual age expiring. */
+  maxAgeReached: boolean;
+}
+
+function assertTimestamp(value: number, label: string): bigint {
+  if (!Number.isInteger(value) || value < 0) {
+    throw new RangeError(`${label} must be a non-negative integer timestamp, got ${value}`);
+  }
+  return BigInt(value);
+}
+
+function assertMaxAge(maxAgeSeconds: number): bigint {
+  if (!Number.isInteger(maxAgeSeconds) || maxAgeSeconds < 0) {
+    throw new RangeError(
+      `maxAgeSeconds must be a non-negative integer, got ${maxAgeSeconds}`,
+    );
+  }
+  return BigInt(maxAgeSeconds);
+}
+
+/**
+ * Computes the releasable balance for a CHW's accrual entries.
+ *
+ * Release is triggered when either the total accrued balance reaches
+ * `threshold` (all entries are then eligible) or the oldest entry has been
+ * held for at least `maxAgeSeconds` (all entries are then eligible). When
+ * neither condition holds, nothing is releasable.
+ *
+ * All arithmetic is performed in bigint; no floating point is involved.
+ */
+export function computeReleasableBalance(
+  entries: readonly AccrualEntry[],
+  threshold: Stroops,
+  now: number,
+  maxAgeSeconds: number,
+): ReleasableBalance {
+  const nowBig = assertTimestamp(now, "now");
+  const maxAgeBig = assertMaxAge(maxAgeSeconds);
+
+  if (entries.length === 0) {
+    return {
+      amount: ZERO_STROOPS,
+      entryIds: [],
+      thresholdReached: false,
+      maxAgeReached: false,
+    };
+  }
+
+  let total = 0n;
+  let oldestEarnedAt: bigint | null = null;
+  for (const entry of entries) {
+    total += entry.amount;
+    const earnedAt = assertTimestamp(entry.earnedAt, "earnedAt");
+    if (oldestEarnedAt === null || earnedAt < oldestEarnedAt) {
+      oldestEarnedAt = earnedAt;
+    }
+  }
+
+  const thresholdReached = total >= threshold;
+  const maxAgeReached = oldestEarnedAt !== null && nowBig - oldestEarnedAt >= maxAgeBig;
+
+  if (!thresholdReached && !maxAgeReached) {
+    return {
+      amount: ZERO_STROOPS,
+      entryIds: [],
+      thresholdReached: false,
+      maxAgeReached: false,
+    };
+  }
+
+  return {
+    amount: stroops(total),
+    entryIds: entries.map((entry) => entry.id),
+    thresholdReached,
+    maxAgeReached,
+  };
+}
+
+/**
+ * Computes the earliest Unix timestamp (in seconds) at which the accrued
+ * balance is expected to be released: whichever comes first of the moment
+ * the threshold is crossed or the oldest entry reaching `maxAgeSeconds`.
+ *
+ * Returns `null` when there are no entries to release.
+ */
+export function computeExpectedReleaseDate(
+  entries: readonly AccrualEntry[],
+  threshold: Stroops,
+  maxAgeSeconds: number,
+): number | null {
+  const maxAgeBig = assertMaxAge(maxAgeSeconds);
+  if (entries.length === 0) return null;
+
+  let total = 0n;
+  let oldestEarnedAt: bigint | null = null;
+  for (const entry of entries) {
+    total += entry.amount;
+    const earnedAt = assertTimestamp(entry.earnedAt, "earnedAt");
+    if (oldestEarnedAt === null || earnedAt < oldestEarnedAt) {
+      oldestEarnedAt = earnedAt;
+    }
+  }
+
+  // Threshold already crossed: release is due immediately (at the latest entry).
+  if (total >= threshold) {
+    let latestEarnedAt = 0n;
+    for (const entry of entries) {
+      const earnedAt = assertTimestamp(entry.earnedAt, "earnedAt");
+      if (earnedAt > latestEarnedAt) latestEarnedAt = earnedAt;
+    }
+    return Number(latestEarnedAt);
+  }
+
+  // Otherwise the oldest entry's age expiry is the release trigger.
+  const ageExpiry = (oldestEarnedAt ?? 0n) + maxAgeBig;
+  return Number(ageExpiry);
+}

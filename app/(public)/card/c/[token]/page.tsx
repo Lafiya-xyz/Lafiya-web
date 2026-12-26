@@ -7,8 +7,13 @@ import {
 } from "@/lib/emergency/capability";
 import { withholdPinGatedFields } from "@/lib/emergency/card-pin";
 import { getCapabilityPinGate } from "@/lib/emergency/card-pin-gate";
+import { formatDateTime } from "@/lib/format/datetime";
 import { logError } from "@/lib/logging/logger";
 import { observeRecordFreshness } from "@/lib/observability/freshness";
+import {
+  getStaticFallbackStore,
+  readStaticFallback,
+} from "@/lib/emergency/static-fallback";
 import { isAttestationTrustDegraded } from "@/lib/stellar/verification-indexer/trust-state";
 import { createAdminClient } from "@/lib/supabase/admin";
 import { createClient } from "@/lib/supabase/server";
@@ -70,6 +75,40 @@ export const metadata: Metadata = {
   robots: { index: false, follow: false },
 };
 
+/**
+ * Issue #1024: renders a first-time scan from the independent backup copy
+ * when the primary database is unreachable. Revoked and expired copies are
+ * refused, and any store failure ends in the same "unavailable" error as
+ * before. The label states the copy's age so it is never mistaken for live.
+ */
+async function renderFromBackupCopy(token: string) {
+  const store = getStaticFallbackStore();
+  const read = store
+    ? await readStaticFallback(store, token).catch(() => null)
+    : null;
+
+  if (read?.status === "served") {
+    return (
+      <>
+        <p role="status">
+          Served from backup copy, as of{" "}
+          {formatDateTime(read.record.storedAt, "an unknown time")}. Live status
+          could not be checked.
+        </p>
+        <EmergencyCardContent
+          card={read.record.card}
+          authorizationKind="capability"
+          pinGate={null}
+        />
+      </>
+    );
+  }
+  if (read?.status === "revoked" || read?.status === "expired") {
+    return <ExpiredCapabilityState />;
+  }
+  throw new Error("UNAVAILABLE");
+}
+
 export default async function CapabilityCardPage({
   params,
   searchParams,
@@ -82,11 +121,18 @@ export default async function CapabilityCardPage({
   if (!isCapabilityToken(token)) notFound();
 
   const supabase = await createClient();
-  const { data, error } = await supabase.rpc("consume_emergency_capability", {
-    p_token_digest: digestCapability(token),
-  });
+  // Issue #1024: an infrastructure failure (error result or thrown network
+  // error) is not "not found". It falls through to the independent backup copy.
+  const lookup = await supabase
+    .rpc("consume_emergency_capability", {
+      p_token_digest: digestCapability(token),
+    })
+    .then(
+      (result) => (result.error ? null : result),
+      () => null,
+    );
 
-  if (error) {
+  if (!lookup) {
     logError(
       "Failed to resolve emergency capability",
       new Error("CAPABILITY_LOOKUP_FAILED"),
@@ -94,10 +140,10 @@ export default async function CapabilityCardPage({
         route: "/card/c/[token]",
       },
     );
-    throw new Error("UNAVAILABLE");
+    return renderFromBackupCopy(token);
   }
 
-  const resolution = data?.[0];
+  const resolution = lookup.data?.[0];
 
   // Malformed and unknown tokens (and a profile made unavailable through
   // consent/lifecycle changes) are indistinguishable from each other, since

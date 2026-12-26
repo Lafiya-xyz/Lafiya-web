@@ -280,8 +280,7 @@ export async function getOutboxLag(): Promise<OutboxLag> {
   const admin = createWorkloadClient("outbox_dispatcher");
 
   const { data, error } = await admin
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    .from("outbox" as any)
+    .from("outbox")
     .select("created_at")
     .is("dispatched_at", null)
     .order("created_at", { ascending: true })
@@ -292,16 +291,110 @@ export async function getOutboxLag(): Promise<OutboxLag> {
     return { lagMs: null, pendingCount: 0 };
   }
 
-  if (!data || (data as unknown[]).length === 0) {
+  if (!data || data.length === 0) {
     return { lagMs: 0, pendingCount: 0 };
   }
 
-  const oldest = new Date((data as Array<{ created_at: string }>)[0].created_at).getTime();
+  const oldest = new Date(data[0].created_at).getTime();
   return {
     lagMs: Date.now() - oldest,
-    pendingCount: (data as unknown[]).length,
+    pendingCount: data.length,
   };
 }
 
 // Re-export validateOutboxPayload for use by write-side callers.
 export { validateOutboxPayload };
+
+// ─── LISTEN/NOTIFY wake-up (issue #1076) ────────────────────────────────────
+
+/** Channel the `outbox_notify_insert` trigger publishes on. */
+export const OUTBOX_NOTIFY_CHANNEL = "outbox_new";
+
+/**
+ * Coalesces bursts of NOTIFY wake-ups into a single dispatch cycle.
+ *
+ * The trigger fires one notification per inserted row; a burst of 500 rows
+ * must not start 500 dispatch cycles.  `schedule()` records that work is
+ * pending and runs `run` at most once per `coalesceMs` window, always
+ * re-running if another notification arrived while a cycle was in flight.
+ *
+ * The scheduled poll (`/api/outbox/dispatch`, every minute) stays in place as
+ * the fallback: if the listener is not running or dies, nothing is lost —
+ * the poll drains the queue on its next tick.
+ */
+export function createOutboxWakeCoalescer(
+  run: () => Promise<unknown> = () => runDispatchCycle(),
+  coalesceMs = 250,
+): { schedule: () => void; stop: () => void } {
+  let timer: ReturnType<typeof setTimeout> | null = null;
+  let running = false;
+  let pending = false;
+  let stopped = false;
+
+  const fire = async () => {
+    timer = null;
+    if (stopped) return;
+    if (running) {
+      pending = true;
+      return;
+    }
+    running = true;
+    try {
+      await run();
+    } catch (err) {
+      logError("outbox: wake-triggered dispatch cycle failed", err);
+    } finally {
+      running = false;
+      if (pending && !stopped) {
+        pending = false;
+        schedule();
+      }
+    }
+  };
+
+  const schedule = () => {
+    if (stopped) return;
+    if (running) {
+      pending = true;
+      return;
+    }
+    if (timer) return;
+    timer = setTimeout(() => void fire(), coalesceMs);
+  };
+
+  return {
+    schedule,
+    stop: () => {
+      stopped = true;
+      if (timer) clearTimeout(timer);
+      timer = null;
+    },
+  };
+}
+
+/**
+ * Subscribes to the `outbox_new` NOTIFY channel through Supabase Realtime and
+ * wakes the dispatcher on each insert.  Returns an unsubscribe function.
+ *
+ * Uses the least-privilege `outbox_dispatcher` workload client (issue #887),
+ * so the listener holds no elevated credentials and consumes one Realtime
+ * connection — well inside the pool budget.
+ */
+export function listenForOutboxInserts(
+  onWake: () => void,
+): () => void {
+  const admin = createWorkloadClient("outbox_dispatcher");
+  const channel = admin
+    .channel("outbox-dispatcher-wake")
+    .on(
+      // eslint-disable-next-line @typescript-eslint/no-explicit-any
+      "postgres_changes" as any,
+      { event: "INSERT", schema: "public", table: "outbox" },
+      () => onWake(),
+    )
+    .subscribe();
+
+  return () => {
+    void admin.removeChannel(channel);
+  };
+}

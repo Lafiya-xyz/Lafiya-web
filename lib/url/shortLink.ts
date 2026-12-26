@@ -1,5 +1,5 @@
 /**
- * Short-link utilities (issue #627, ADR-004).
+ * Short-link utilities (issue #627, ADR-0006).
  *
  * Generates opaque base62 codes (64-bit entropy, 11 characters) for the
  * short-link redirect prototype and manages their persistence.

@@ -4,7 +4,7 @@ import { StrKey } from "@stellar/stellar-sdk";
 
 /**
  * Spike PoC — passkey (secp256r1) smart-wallet primitives for CHWs
- * (see docs/adr-006-passkey-smart-wallets.md; issue #903).
+ * (see docs/adr/0008-passkey-smart-wallets.md; issue #903).
  *
  * A Soroban *custom account* contract verifies WebAuthn assertions itself, so
  * the CHW's signing root is a P-256 passkey held by the platform authenticator

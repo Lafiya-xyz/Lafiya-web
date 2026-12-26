@@ -6,7 +6,6 @@ import {
   withSpecialCategoryWithheld,
 } from "@/lib/emergency/special-category";
 import { logError } from "@/lib/logging/logger";
-import { buildCardPdf, buildLargePrintCardPdf } from "@/lib/pdf/accessible-card";
 import { createClient } from "@/lib/supabase/server";
 
 /**
@@ -88,10 +87,11 @@ export async function POST(request: Request) {
   }
 
   try {
-    const { cardUrl, cardPin, specialCategory } = parsed.data;
-    const card = withSpecialCategoryWithheld(
-      parsed.data.card,
-      specialCategory ?? [],
+    const { card, cardUrl, cardPin } = parsed.data;
+    // Issue #1072: load the PDF builder lazily so the PDF dependency is only
+    // pulled in when this route is actually invoked.
+    const { buildCardPdf, buildLargePrintCardPdf } = await import(
+      "@/lib/pdf/accessible-card"
     );
     if (format === "large-print") {
       const pdf = buildLargePrintCardPdf(card);

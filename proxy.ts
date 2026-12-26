@@ -12,9 +12,18 @@ import {
 } from "@/lib/sessions/throttle";
 import { coarseUserAgent } from "@/lib/sessions/user-agent";
 import type { Database } from "@/lib/supabase/types";
+import { setReturnTargetCookie } from "@/lib/url/return-target";
 
 const PROTECTED_PREFIXES = ["/profile"];
 const AUTH_ONLY_PATHS = ["/signin", "/signup"];
+
+// Issue #1147: shared with app/api/csp-report and app/api/e so the CSP
+// reporting endpoint and the analytics beacon stay in sync with the proxy.
+const CSP_REPORT_PATH = "/api/csp-report";
+const CSP_REPORT_ENDPOINT_NAME = "csp-endpoint";
+const ANALYTICS_PATH = "/api/e";
+
+const sessionTouchThrottle = createSessionTouchThrottle();
 
 // Roles are stored in app_metadata, which can only be written by the service
 // role. Never trust user_metadata here — it is user-writable.
@@ -29,6 +38,19 @@ function getAdminRoles(user: { app_metadata?: Record<string, unknown> } | null) 
 }
 
 export async function proxy(request: NextRequest) {
+  // Issue #1027: in production, only serve requests addressed to an origin we
+  // were configured to generate links for. A foreign Host is a misdirected
+  // request, so refuse it before any session work or link generation.
+  if (process.env.NODE_ENV === "production") {
+    const host = request.headers.get("host")?.trim().toLowerCase();
+    const allowedHosts = resolvePublicOrigins(process.env).map(
+      (origin) => new URL(origin).host.toLowerCase(),
+    );
+    if (!host || !allowedHosts.includes(host)) {
+      return new NextResponse(null, { status: 421 });
+    }
+  }
+
   // Issue #520: this is a high-frequency, unauthenticated, browser-fired
   // endpoint -- it must never wait on (or be redirected by) the session
   // check below, so it is excluded from the whole auth pipeline, not just
@@ -137,8 +159,9 @@ export async function proxy(request: NextRequest) {
 
   if (!user && isProtected) {
     const signInUrl = new URL("/signin", request.url);
-    signInUrl.searchParams.set("next", pathname);
-    return NextResponse.redirect(signInUrl);
+    const redirect = NextResponse.redirect(signInUrl);
+    setReturnTargetCookie(redirect, pathname);
+    return redirect;
   }
 
   if (user && isAuthOnly) {
@@ -152,8 +175,9 @@ export async function proxy(request: NextRequest) {
 
     if (!user) {
       const signInUrl = new URL("/signin", request.url);
-      signInUrl.searchParams.set("next", pathname);
-      return NextResponse.redirect(signInUrl);
+      const redirect = NextResponse.redirect(signInUrl);
+      setReturnTargetCookie(redirect, pathname);
+      return redirect;
     }
 
     // Roles come from app_metadata (service-role-set only). Non-admins are
@@ -167,10 +191,18 @@ export async function proxy(request: NextRequest) {
     const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
     if (aal?.currentLevel !== "aal2") {
       const mfaUrl = new URL("/signin", request.url);
-      mfaUrl.searchParams.set("next", pathname);
       mfaUrl.searchParams.set("mfa", "required");
-      return NextResponse.redirect(mfaUrl);
+      const redirect = NextResponse.redirect(mfaUrl);
+      setReturnTargetCookie(redirect, pathname);
+      return redirect;
     }
+  }
+
+  if (isProtected) {
+    // Issue #1047: authenticated profile documents and RSC payloads must never
+    // be stored in the HTTP cache or restored from the back/forward cache, so
+    // Back after sign-out cannot re-display PHI from a shared device.
+    response.headers.set("Cache-Control", "private, no-store, max-age=0");
   }
 
   return response;

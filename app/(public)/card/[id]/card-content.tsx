@@ -22,6 +22,7 @@ import {
   DRUG_INTERACTIONS_VERSION,
   drugInteractionWarnings,
 } from "@/lib/clinical/drug-interactions";
+import { formatMedications } from "@/lib/clinical/dose-units";
 import { OfflineEnvelopeSource } from "@/lib/emergency/offline-source";
 import type { EmergencyCardRow } from "@/lib/supabase/types";
 
@@ -176,6 +177,7 @@ export function EmergencyCardContent({
 
   const medications = formatMedications(
     (card.medications as unknown[] | null) ?? null,
+    locale,
   );
 
   // Issue #917: interaction warnings are computed server-side from the
