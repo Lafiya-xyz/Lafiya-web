@@ -12,8 +12,6 @@
  * mobile network name before anything is stored or counted.
  */
 
-import { createHmac, timingSafeEqual } from "crypto";
-
 export type DeliveryState = "pending" | "accepted" | "sent" | "delivered" | "undelivered" | "failed";
 export type SmsProvider = "termii" | "twilio";
 export type NigerianNetwork = "mtn" | "airtel" | "glo" | "9mobile" | "unknown";
@@ -67,39 +65,6 @@ const TERMII_MAP: Record<string, DeliveryState> = {
 export function normalizeStatus(provider: SmsProvider, status: string): DeliveryState | null {
   const key = status.trim().toLowerCase();
   return (provider === "twilio" ? TWILIO_MAP : TERMII_MAP)[key] ?? null;
-}
-
-function safeEqual(a: string, b: string): boolean {
-  const x = Buffer.from(a);
-  const y = Buffer.from(b);
-  return x.length === y.length && timingSafeEqual(x, y);
-}
-
-/**
- * Twilio: base64(HMAC-SHA1(authToken, url + sorted key/value pairs)).
- * https://www.twilio.com/docs/usage/webhooks/webhooks-security
- */
-export function verifyTwilioSignature(
-  url: string,
-  params: Record<string, string>,
-  signature: string | null,
-  authToken: string | undefined,
-): boolean {
-  if (!signature || !authToken) return false;
-  const data = Object.keys(params).sort().reduce((acc, k) => acc + k + params[k], url);
-  const expected = createHmac("sha1", authToken).update(data).digest("base64");
-  return safeEqual(expected, signature);
-}
-
-/** Termii: hex(HMAC-SHA512(secret, rawBody)) in `X-Termii-Signature`. */
-export function verifyTermiiSignature(
-  rawBody: string,
-  signature: string | null,
-  secret: string | undefined,
-): boolean {
-  if (!signature || !secret) return false;
-  const expected = createHmac("sha512", secret).update(rawBody).digest("hex");
-  return safeEqual(expected, signature.toLowerCase());
 }
 
 /** Calling-code prefix only (1–3 digits). Never returns the subscriber number. */

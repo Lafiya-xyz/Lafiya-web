@@ -6,7 +6,7 @@
  * stored only as a SHA-256 hash of the normalized address.
  */
 
-import { createHash, createHmac, timingSafeEqual } from "crypto";
+import { createHash } from "crypto";
 
 export type SuppressionReason = "hard_bounce" | "soft_bounce" | "complaint";
 
@@ -32,23 +32,6 @@ export const TRANSACTIONAL_EXCEPTIONS: ReadonlySet<string> = new Set([
 
 export function hashAddress(address: string): string {
   return createHash("sha256").update(address.trim().toLowerCase()).digest("hex");
-}
-
-/** Constant-time HMAC-SHA256 (hex or base64) signature check over the raw body. */
-export function verifyWebhookSignature(
-  rawBody: string,
-  signature: string | null,
-  secret: string | undefined,
-): boolean {
-  if (!signature || !secret) return false;
-  const mac = createHmac("sha256", secret).update(rawBody);
-  const digest = mac.digest();
-  const candidates = [digest.toString("hex"), digest.toString("base64")];
-  const given = Buffer.from(signature.replace(/^sha256=/, ""));
-  return candidates.some((c) => {
-    const expected = Buffer.from(c);
-    return expected.length === given.length && timingSafeEqual(expected, given);
-  });
 }
 
 export interface EmailEvent {

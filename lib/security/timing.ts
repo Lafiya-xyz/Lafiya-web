@@ -1,6 +1,7 @@
 // Kept free of path aliases and runtime-only TypeScript syntax so the
 // benchmark harness (bench/auth-enumeration/harness.mjs) can import this exact
 // file under Node's built-in type stripping.
+import { timingSafeEqual } from "node:crypto";
 
 /**
  * Minimum wall-clock duration of a sign-in attempt. Supabase only runs the
@@ -56,4 +57,14 @@ export async function withTimingFloor<T>(
   }
   await pad();
   return result;
+}
+
+/**
+ * Constant-time string equality for secrets and signatures. Length mismatches
+ * return false immediately (length is not secret for MAC outputs).
+ */
+export function constantTimeEqual(a: string, b: string): boolean {
+  const left = Buffer.from(a);
+  const right = Buffer.from(b);
+  return left.length === right.length && timingSafeEqual(left, right);
 }

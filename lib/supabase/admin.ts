@@ -21,6 +21,7 @@ export const ADMIN_PURPOSES = [
   "synthetic-monitor",
   "abuse-reports",
   "session-epoch",
+  "inbound-webhooks",
 ] as const;
 
 export type AdminPurpose = (typeof ADMIN_PURPOSES)[number];
