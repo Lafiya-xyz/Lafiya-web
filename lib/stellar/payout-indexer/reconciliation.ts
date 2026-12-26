@@ -17,6 +17,14 @@ import { createWorkloadClient } from "@/lib/supabase/workload";
 import type { Database } from "@/lib/supabase/types";
 import { logError, logInfo, logWarn } from "@/lib/logging/logger";
 import { payoutBatchReference } from "./batch-payout";
+import {
+  AnchorTransactionClient,
+  type AnchorTransactionRecord,
+  type AnchorTransactionStatus,
+} from "@/lib/stellar/anchor/transactions";
+import { alertPayoutsOnCall } from "@/lib/stellar/anchor/oncall";
+import { openDisputeForBreak } from "@/lib/stellar/anchor/disputes";
+import { signFunderReport } from "@/lib/stellar/anchor/funder-report";
 
 /** A payout observed on-chain, as needed for reference-first matching. */
 export interface ObservedPayout {

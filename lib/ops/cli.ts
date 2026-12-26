@@ -24,6 +24,11 @@ import {
   resolveSeverity,
   type TimelineEntry,
 } from "./incident";
+import {
+  runAttestationDriftAudit,
+  type DriftAuditReport,
+  type DriftCategory,
+} from "../phi/attestation-drift-audit";
 
 export interface Operator {
   id: string;
@@ -157,6 +162,42 @@ export const COMMANDS: Record<string, CommandDef> = {
       ),
   },
 };
+
+/** Categories the repair command is allowed to fix automatically. */
+export const SAFE_REPAIR_CATEGORIES: DriftCategory[] = [
+  "stale_stored_hash",
+  "missing_index_entry",
+];
+
+/**
+ * Renders the PHI-free drift audit report: record IDs and categories only.
+ * Never includes names, phone numbers, or any other record content.
+ */
+export function renderDriftAuditReport(report: DriftAuditReport): string {
+  const lines = [
+    `# Attestation drift audit (${report.generatedAt})`,
+    "",
+    `Records scanned: ${report.scanned}`,
+    `On-chain sample: ${report.onChainSample}`,
+    `Unexpected discrepancies: ${report.unexpectedCount}`,
+    "",
+    "| Category | Count |",
+    "|---|---|",
+  ];
+  for (const [category, count] of Object.entries(report.counts)) {
+    lines.push(`| ${category} | ${count} |`);
+  }
+  lines.push("", "## Discrepancies", "");
+  if (report.discrepancies.length === 0) {
+    lines.push("None.");
+  } else {
+    lines.push("| Record ID | Category | Repaired |", "|---|---|---|");
+    for (const d of report.discrepancies) {
+      lines.push(`| ${d.recordId} | ${d.category} | ${d.repaired ? "yes" : "no"} |`);
+    }
+  }
+  return lines.join("\n");
+}
 
 export interface GameDayScenario {
   id: string;
@@ -470,7 +511,19 @@ export async function runCommand(
     if (scenario) deps.log(renderScenarioPlan(scenario));
     return 0;
   }
-  if (flags.execute !== "true") {    deps.log(
+  if (flags.execute !== "true") {
+    if (command === "attestation:drift-audit") {
+      const report = await deps.db.runDriftAudit({
+        repair: false,
+        sampleSize: args.sample ? Number(args.sample) : undefined,
+      });
+      deps.log(renderDriftAuditReport(report));
+      deps.log(
+        `[dry-run] ${plan} (env=${flags.env}). Re-run with --execute to apply.`,
+      );
+      return 0;
+    }
+    deps.log(
       `[dry-run] ${plan} (env=${flags.env}). Re-run with --execute to apply.`,
     );
     return 0;
@@ -595,6 +648,11 @@ export function supabaseDeps(): RunDeps {
             environment: e.environment,
           }),
         ),
+      runDriftAudit: (options) =>
+        runAttestationDriftAudit({
+          repair: options.repair,
+          sampleSize: options.sampleSize,
+        }),
     },
   };
 }
@@ -630,6 +688,7 @@ function dryRunDeps(): RunDeps {
       recordCanaryDecision: refuse,
       emergencyCardAsOf: refuse,
       audit: refuse,
+      runDriftAudit: refuse,
     },
   };
 }

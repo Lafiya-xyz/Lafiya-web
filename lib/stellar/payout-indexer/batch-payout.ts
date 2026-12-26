@@ -472,47 +472,198 @@ export async function bisectAndRetry(
   return { quarantined, retryable };
 }
 
-/** Serial submission across a set of built batches, bisecting on failure. One retry cycle per bad recipient (acceptance criterion: a bad recipient never blocks the rest for more than one retry cycle). */
+/** Shared retry budget used by every submission path (issue #1058). */
+export interface SubmissionRetryBudget {
+  /** Maximum number of attempts (including the first) per transaction. */
+  maxAttempts: number;
+  /** Maximum number of fee bumps allowed for a single transaction. */
+  maxFeeBumps: number;
+  /** Maximum number of sequence rebuilds allowed for a single transaction. */
+  maxSequenceRebuilds: number;
+}
+
+export const DEFAULT_SUBMISSION_RETRY_BUDGET: SubmissionRetryBudget = {
+  maxAttempts: 5,
+  maxFeeBumps: 2,
+  maxSequenceRebuilds: 3,
+};
+
+/** Emits one action-labelled metric per submission outcome (issue #1058). */
+export type SubmissionMetricSink = (metric: {
+  action: SubmissionAction;
+  metricLabel: string;
+  retryAfterMs?: number;
+}) => void;
+
+export interface SubmitBatchesOptions {
+  /** Shared retry budget; defaults to `DEFAULT_SUBMISSION_RETRY_BUDGET`. */
+  retryBudget?: SubmissionRetryBudget;
+  /** Optional metric sink so dashboards can break down outcomes by action. */
+  onMetric?: SubmissionMetricSink;
+  /** Optional sleep injection for tests. */
+  sleep?: (ms: number) => Promise<void>;
+  /** Optional fee-bump hook; when omitted, fee bumps are treated as permanent failures. */
+  bumpFee?: (recipients: PayoutRecipient[], tx: Transaction) => Promise<Transaction>;
+  /** Optional Soroban footprint restore hook (re-simulate + restore). */
+  restoreFootprint?: (recipients: PayoutRecipient[]) => Promise<Transaction>;
+}
+
+interface SubmitOutcome {
+  ok: boolean;
+  classification?: SubmissionClassification;
+  tx?: Transaction;
+}
+
+function defaultSleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Serial submission across a set of built batches, bisecting on failure. One
+ * retry cycle per bad recipient (acceptance criterion: a bad recipient never
+ * blocks the rest for more than one retry cycle).
+ *
+ * Every `submitTransaction` result and simulation error is routed through
+ * `classifySubmissionResult()` (issue #1058) and handled according to the
+ * returned action together with the shared retry budget.
+ */
 export async function submitBatchesSerially(
   batches: BuiltBatch[],
   horizon: Horizon.Server,
   rebuildAndResign: (recipients: PayoutRecipient[]) => Promise<Transaction>,
   quarantine: (recipient: PayoutRecipient, reasonCode: string) => Promise<void>,
+  options: SubmitBatchesOptions = {},
 ): Promise<{ submitted: PayoutRecipient[]; quarantined: BisectionResult["quarantined"] }> {
   const submitted: PayoutRecipient[] = [];
   const quarantinedAll: BisectionResult["quarantined"] = [];
+  const budget = options.retryBudget ?? DEFAULT_SUBMISSION_RETRY_BUDGET;
+  const sleep = options.sleep ?? defaultSleep;
+  const emit = options.onMetric ?? (() => {});
+
+  const submitWithPolicy = async (
+    recipients: PayoutRecipient[],
+    initialTx: Transaction,
+  ): Promise<SubmitOutcome> => {
+    let tx = initialTx;
+    let attempts = 0;
+    let feeBumps = 0;
+    let sequenceRebuilds = 0;
+    let lastSubmittedBytes: string | null = null;
+
+    while (attempts < budget.maxAttempts) {
+      attempts += 1;
+      const bytes = tx.toXDR();
+      // Never resubmit identical bytes after a sequence rebuild.
+      if (lastSubmittedBytes !== null && bytes === lastSubmittedBytes) {
+        tx = await rebuildAndResign(recipients);
+        sequenceRebuilds += 1;
+        if (sequenceRebuilds > budget.maxSequenceRebuilds) {
+          emit({ action: "fail_permanent", metricLabel: "submission_fail_permanent" });
+          return { ok: false };
+        }
+        continue;
+      }
+      lastSubmittedBytes = bytes;
+
+      try {
+        await horizon.submitTransaction(tx);
+        emit({ action: "none", metricLabel: "submission_success" });
+        return { ok: true, tx };
+      } catch (err) {
+        const classification = classifySubmissionResult(err);
+        emit({
+          action: classification.action,
+          metricLabel: classification.metricLabel,
+          retryAfterMs: classification.retryAfter,
+        });
+
+        switch (classification.action) {
+          case "retry_same_tx": {
+            if (attempts >= budget.maxAttempts) return { ok: false, classification };
+            await sleep(classification.retryAfter);
+            // Allow identical bytes to be retried for transient errors.
+            lastSubmittedBytes = null;
+            continue;
+          }
+          case "rebuild_sequence": {
+            if (sequenceRebuilds >= budget.maxSequenceRebuilds) {
+              return { ok: false, classification };
+            }
+            sequenceRebuilds += 1;
+            tx = await rebuildAndResign(recipients);
+            lastSubmittedBytes = null;
+            continue;
+          }
+          case "bump_fee": {
+            if (feeBumps >= budget.maxFeeBumps || !options.bumpFee) {
+              return { ok: false, classification };
+            }
+            feeBumps += 1;
+            tx = await options.bumpFee(recipients, tx);
+            lastSubmittedBytes = null;
+            continue;
+          }
+          case "restore_footprint": {
+            if (!options.restoreFootprint) {
+              return { ok: false, classification };
+            }
+            tx = await options.restoreFootprint(recipients);
+            lastSubmittedBytes = null;
+            continue;
+          }
+          case "fail_permanent":
+          default: {
+            return { ok: false, classification };
+          }
+        }
+      }
+    }
+
+    return { ok: false };
+  };
 
   for (const batch of batches) {
-    try {
-      await horizon.submitTransaction(batch.transaction);
+    const outcome = await submitWithPolicy(batch.recipients, batch.transaction);
+    if (outcome.ok) {
       submitted.push(...batch.recipients);
-    } catch (err) {
-      const operationCodes = extractOperationCodes(err);
-      const result = await bisectAndRetry(
-        batch.recipients,
-        async (subset) => {
-          try {
-            const tx = await rebuildAndResign(subset);
-            await horizon.submitTransaction(tx);
-            return { ok: true };
-          } catch (subErr) {
-            return { ok: false, operationCodes: extractOperationCodes(subErr) };
-          }
-        },
-        quarantine,
-      );
-      submitted.push(...result.retryable);
-      quarantinedAll.push(...result.quarantined);
-      void operationCodes; // top-level codes are informational only; per-subset codes drive quarantine reasons
+      continue;
     }
+
+    const result = await bisectAndRetry(
+      batch.recipients,
+      async (subset) => {
+        const tx = await rebuildAndResign(subset);
+        const subOutcome = await submitWithPolicy(subset, tx);
+        if (subOutcome.ok) return { ok: true };
+        return {
+          ok: false,
+          operationCodes: extractOperationCodes(subOutcome.classification),
+        };
+      },
+      quarantine,
+    );
+    submitted.push(...result.retryable);
+    quarantinedAll.push(...result.quarantined);
   }
 
   return { submitted, quarantined: quarantinedAll };
 }
 
-function extractOperationCodes(err: unknown): string[] {
-  const response = (err as { response?: { data?: { extras?: { result_codes?: { operations?: string[] } } } } })
-    ?.response;
+function extractOperationCodes(
+  classificationOrErr: SubmissionClassification | unknown,
+): string[] {
+  if (
+    classificationOrErr &&
+    typeof classificationOrErr === "object" &&
+    "operationCodes" in classificationOrErr &&
+    Array.isArray((classificationOrErr as { operationCodes?: unknown }).operationCodes)
+  ) {
+    const codes = (classificationOrErr as { operationCodes: string[] }).operationCodes;
+    return codes.length > 0 ? codes : ["unknown_error"];
+  }
+  const response = (classificationOrErr as {
+    response?: { data?: { extras?: { result_codes?: { operations?: string[] } } } };
+  })?.response;
   return response?.data?.extras?.result_codes?.operations ?? ["unknown_error"];
 }
 

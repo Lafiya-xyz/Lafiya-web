@@ -1,464 +1,340 @@
+import { describe, it, expect, beforeEach } from 'vitest';
+import {
+  reconcileThreeWay,
+  classifyBreak,
+  BreakCategory,
+  type LedgerEntry,
+  type OnChainTransaction,
+  type AnchorTransaction,
+  type ReconciliationBreak,
+  type ReconciliationInput,
+} from './reconciliation';
+
 /**
- * Tests for reconciliation engine: detecting and resolving inconsistent records.
+ * Fixture-based tests for three-way reconciliation break categories (issue #1062).
+ *
+ * Sources reconciled:
+ *   1. Internal payout ledger entry
+ *   2. On-chain Stellar transaction
+ *   3. Anchor off-ramp transaction / settlement statement
  */
 
-import { describe, it, expect } from "vitest";
-import {
-  type ReconciliationRecord,
-  type ReconciliationBatch,
-} from "./reconciliation";
+const FX_TOLERANCE_BPS = 50; // 0.5%
+const ANCHOR_PENDING_SLA_MS = 24 * 60 * 60 * 1000; // 24h
 
-describe("Reconciliation Engine", () => {
-  describe("Inconsistency Detection", () => {
-    it("identifies paid but not verified records", () => {
-      const record: ReconciliationRecord = {
-        recordHash: "hash1",
-        attestationExists: false, // No attestation
-        payoutStatus: "paid", // But marked paid
-        isInconsistent: true,
-        inconsistencyType: "paid_without_attestation",
-      };
+const NOW = new Date('2025-01-15T12:00:00.000Z');
 
-      expect(record.isInconsistent).toBe(true);
-      expect(record.inconsistencyType).toContain("paid_without_attestation");
+function makeLedgerEntry(overrides: Partial<LedgerEntry> = {}): LedgerEntry {
+  return {
+    id: 'ledger-1',
+    chwId: 'chw-1',
+    payoutId: 'payout-1',
+    amount: '100.00',
+    currency: 'USDC',
+    stellarTxHash: 'hash-1',
+    createdAt: new Date('2025-01-14T10:00:00.000Z'),
+    ...overrides,
+  };
+}
+
+function makeOnChainTx(overrides: Partial<OnChainTransaction> = {}): OnChainTransaction {
+  return {
+    hash: 'hash-1',
+    amount: '100.00',
+    asset: 'USDC',
+    destination: 'anchor-account-1',
+    memo: 'payout-1',
+    createdAt: new Date('2025-01-14T10:05:00.000Z'),
+    successful: true,
+    ...overrides,
+  };
+}
+
+function makeAnchorTx(overrides: Partial<AnchorTransaction> = {}): AnchorTransaction {
+  return {
+    anchorTransactionId: 'anchor-tx-1',
+    stellarTxHash: 'hash-1',
+    status: 'completed',
+    amountIn: '100.00',
+    amountInAsset: 'USDC',
+    amountOut: '150000.00',
+    amountOutAsset: 'NGN',
+    fxRate: '1500.00',
+    updatedAt: new Date('2025-01-14T11:00:00.000Z'),
+    ...overrides,
+  };
+}
+
+function makeInput(overrides: Partial<ReconciliationInput> = {}): ReconciliationInput {
+  return {
+    ledgerEntries: [makeLedgerEntry()],
+    onChainTransactions: [makeOnChainTx()],
+    anchorTransactions: [makeAnchorTx()],
+    now: NOW,
+    fxToleranceBps: FX_TOLERANCE_BPS,
+    anchorPendingSlaMs: ANCHOR_PENDING_SLA_MS,
+    ...overrides,
+  };
+}
+
+describe('three-way reconciliation break categories', () => {
+  let result: ReturnType<typeof reconcileThreeWay>;
+
+  describe('happy path (no breaks)', () => {
+    beforeEach(() => {
+      result = reconcileThreeWay(makeInput());
     });
 
-    it("identifies verified but not paid records", () => {
-      const record: ReconciliationRecord = {
-        recordHash: "hash2",
-        attestationExists: true,
-        attestationTxHash: "att-tx",
-        payoutStatus: "pending", // Not paid
-        isInconsistent: true,
-        inconsistencyType: "verified_not_paid",
-      };
-
-      expect(record.isInconsistent).toBe(true);
-      expect(record.inconsistencyType).toContain("verified_not_paid");
+    it('reconciles a fully matched payout with no breaks', () => {
+      expect(result.breaks).toHaveLength(0);
+      expect(result.matched).toHaveLength(1);
     });
 
-    it("identifies revoked but paid records", () => {
-      const record: ReconciliationRecord = {
-        recordHash: "hash3",
-        attestationExists: true,
-        revoked: true, // Revoked
-        payoutStatus: "paid", // But paid
-        isInconsistent: true,
-        inconsistencyType: "revoked_but_paid",
-      };
-
-      expect(record.isInconsistent).toBe(true);
-      expect(record.inconsistencyType).toContain("revoked_but_paid");
-    });
-
-    it("identifies expired but paid records", () => {
-      const now = Math.floor(Date.now() / 1000);
-      const record: ReconciliationRecord = {
-        recordHash: "hash4",
-        attestationExists: true,
-        expiry: now - 1000, // Expired
-        payoutStatus: "paid", // But paid
-        isInconsistent: true,
-        inconsistencyType: "expired_but_paid",
-      };
-
-      expect(record.isInconsistent).toBe(true);
-      expect(record.inconsistencyType).toContain("expired_but_paid");
-    });
-
-    it("identifies address mismatch records", () => {
-      const record: ReconciliationRecord = {
-        recordHash: "hash5",
-        payoutStatus: "address_mismatch",
-        isInconsistent: true,
-        inconsistencyType: "address_mismatch",
-      };
-
-      expect(record.isInconsistent).toBe(true);
-      expect(record.inconsistencyType).toContain("address_mismatch");
-    });
-
-    it("identifies consistent records (no issues)", () => {
-      const record: ReconciliationRecord = {
-        recordHash: "hash6",
-        attestationExists: true,
-        payoutStatus: "paid",
-        isInconsistent: false,
-      };
-
-      expect(record.isInconsistent).toBe(false);
+    it('marks the matched payout as reconciled across all three sources', () => {
+      const match = result.matched[0];
+      expect(match.ledgerEntryId).toBe('ledger-1');
+      expect(match.stellarTxHash).toBe('hash-1');
+      expect(match.anchorTransactionId).toBe('anchor-tx-1');
     });
   });
 
-  describe("Reconciliation Batch Summary", () => {
-    it("categorizes records correctly", () => {
-      const batch: ReconciliationBatch = {
-        totalRecords: 10,
-        inconsistentRecords: [
-          {
-            recordHash: "1",
-            attestationExists: false,
-            payoutStatus: "paid",
-            isInconsistent: true,
-          },
-          {
-            recordHash: "2",
-            attestationExists: true,
-            payoutStatus: "pending",
-            isInconsistent: true,
-          },
-        ],
-        paidButNotVerified: [
-          {
-            recordHash: "1",
-            attestationExists: false,
-            payoutStatus: "paid",
-            isInconsistent: true,
-          },
-        ],
-        verifiedButNotPaid: [
-          {
-            recordHash: "2",
-            attestationExists: true,
-            payoutStatus: "pending",
-            isInconsistent: true,
-          },
-        ],
-        revokedButPaid: [],
-        expiredButPaid: [],
-        addressMismatchRecords: [],
-      };
-
-      expect(batch.totalRecords).toBe(10);
-      expect(batch.inconsistentRecords.length).toBe(2);
-      expect(batch.paidButNotVerified.length).toBe(1);
-      expect(batch.verifiedButNotPaid.length).toBe(1);
+  describe('on-chain without anchor record', () => {
+    beforeEach(() => {
+      result = reconcileThreeWay(
+        makeInput({
+          anchorTransactions: [],
+        }),
+      );
     });
 
-    it("tracks multiple inconsistency types per record", () => {
-      const record: ReconciliationRecord = {
-        recordHash: "hash",
-        attestationExists: true,
-        revoked: true,
-        expiry: Math.floor(Date.now() / 1000) - 1000,
-        payoutStatus: "paid",
-        isInconsistent: true,
-        inconsistencyType: "revoked_but_paid, expired_but_paid",
-      };
+    it('detects a break when the on-chain leg has no anchor record', () => {
+      expect(result.breaks).toHaveLength(1);
+      const brk = result.breaks[0];
+      expect(brk.category).toBe(BreakCategory.ON_CHAIN_WITHOUT_ANCHOR_RECORD);
+    });
 
-      expect(record.inconsistencyType).toContain("revoked_but_paid");
-      expect(record.inconsistencyType).toContain("expired_but_paid");
+    it('classifies the break with the on-chain hash and ledger reference', () => {
+      const brk = result.breaks[0];
+      expect(brk.stellarTxHash).toBe('hash-1');
+      expect(brk.ledgerEntryId).toBe('ledger-1');
+      expect(brk.anchorTransactionId).toBeUndefined();
+    });
+
+    it('classifyBreak returns the same category for the raw break', () => {
+      const brk = result.breaks[0];
+      expect(classifyBreak(brk, makeInput({ anchorTransactions: [] }))).toBe(
+        BreakCategory.ON_CHAIN_WITHOUT_ANCHOR_RECORD,
+      );
     });
   });
 
-  describe("Evidence Chain Reconstruction", () => {
-    it("builds chronological timeline of decisions", () => {
-      const chain = [
-        {
-          type: "attestation",
-          timestamp: "2026-08-20T12:00:00Z",
-          ledger: BigInt(100),
-          txHash: "att-tx",
-          decision: "pending",
-        },
-        {
-          type: "payout",
-          timestamp: "2026-08-20T12:05:00Z",
-          ledger: BigInt(105),
-          txHash: "pay-tx",
-          decision: "paid",
-        },
-        {
-          type: "attestation",
-          timestamp: "2026-08-20T12:10:00Z",
-          ledger: BigInt(110),
-          txHash: "att-tx-2",
-          decision: "revoked",
-        },
-      ];
-
-      // Verify chronological order
-      for (let i = 1; i < chain.length; i++) {
-        const prev = new Date(chain[i - 1].timestamp);
-        const curr = new Date(chain[i].timestamp);
-        expect(curr.getTime()).toBeGreaterThanOrEqual(prev.getTime());
-      }
+  describe('anchor pending beyond SLA', () => {
+    beforeEach(() => {
+      result = reconcileThreeWay(
+        makeInput({
+          anchorTransactions: [
+            makeAnchorTx({
+              status: 'pending',
+              // 48h before NOW -> beyond the 24h SLA
+              updatedAt: new Date('2025-01-13T12:00:00.000Z'),
+            }),
+          ],
+        }),
+      );
     });
 
-    it("detects timeline anomalies (impossible order)", () => {
-      const anomalous = [
-        {
-          type: "payout",
-          timestamp: "2026-08-20T12:05:00Z", // Payout first
-          decision: "paid",
-        },
-        {
-          type: "attestation",
-          timestamp: "2026-08-20T12:00:00Z", // Attestation later (backwards)
-          decision: "pending",
-        },
-      ];
+    it('detects a break when the anchor transaction is pending beyond the SLA', () => {
+      expect(result.breaks).toHaveLength(1);
+      const brk = result.breaks[0];
+      expect(brk.category).toBe(BreakCategory.ANCHOR_PENDING_BEYOND_SLA);
+    });
 
-      // Out-of-order, but valid (observation table handles this)
-      const payoutTime = new Date(anomalous[0].timestamp);
-      const attestationTime = new Date(anomalous[1].timestamp);
-      expect(payoutTime > attestationTime).toBe(true);
+    it('records the ageing of the pending break', () => {
+      const brk = result.breaks[0];
+      expect(brk.ageMs).toBeGreaterThanOrEqual(ANCHOR_PENDING_SLA_MS);
+      expect(brk.ageMs).toBe(48 * 60 * 60 * 1000);
+    });
+
+    it('does not flag an anchor transaction pending within the SLA', () => {
+      const withinSla = reconcileThreeWay(
+        makeInput({
+          anchorTransactions: [
+            makeAnchorTx({
+              status: 'pending',
+              // 2h before NOW -> within the 24h SLA
+              updatedAt: new Date('2025-01-15T10:00:00.000Z'),
+            }),
+          ],
+        }),
+      );
+      expect(withinSla.breaks).toHaveLength(0);
     });
   });
 
-  describe("Recommendation Generation", () => {
-    it("recommends action for paid without attestation", () => {
-      const recommendations = [
-        "WARNING: Record is marked paid but has no attestation evidence. Review Soroban RPC logs.",
-        "ACTION: Query contract directly to verify attestation status.",
-      ];
-
-      expect(recommendations.length).toBeGreaterThan(0);
-      expect(recommendations[0]).toContain("WARNING");
-      expect(recommendations[1]).toContain("ACTION");
+  describe('amount mismatch beyond FX tolerance', () => {
+    beforeEach(() => {
+      result = reconcileThreeWay(
+        makeInput({
+          anchorTransactions: [
+            makeAnchorTx({
+              // Expected 100 USDC * 1500 = 150000 NGN; received 140000 NGN (~6.7% off)
+              amountOut: '140000.00',
+            }),
+          ],
+        }),
+      );
     });
 
-    it("recommends action for verified but not paid", () => {
-      const recommendations = [
-        "INFO: Attestation recorded but payout not yet confirmed. Verify payout status in Horizon.",
-        "ACTION: Check CHW address and payout pool configuration.",
-      ];
-
-      expect(recommendations.length).toBeGreaterThan(0);
-      expect(recommendations[0]).toContain("INFO");
-      expect(recommendations[1]).toContain("ACTION");
+    it('detects a break when the anchor amount is outside the FX tolerance', () => {
+      expect(result.breaks).toHaveLength(1);
+      const brk = result.breaks[0];
+      expect(brk.category).toBe(BreakCategory.AMOUNT_MISMATCH_BEYOND_FX_TOLERANCE);
     });
 
-    it("escalates revoked but paid to CRITICAL", () => {
-      const recommendations = [
-        "CRITICAL: Attestation is revoked but payout marked paid. Manual review required.",
-        "ACTION: Consult with CHW and operations team for remediation.",
-      ];
-
-      expect(recommendations[0]).toContain("CRITICAL");
-      expect(recommendations[0]).toContain("revoked");
+    it('records the expected and actual amounts on the break', () => {
+      const brk = result.breaks[0];
+      expect(brk.expectedAmount).toBe('150000.00');
+      expect(brk.actualAmount).toBe('140000.00');
     });
 
-    it("alerts on unresolved conflicts", () => {
-      const recommendations = [
-        "ALERT: 2 unresolved conflict observations detected.",
-        "ACTION: Review conflicting_observations table for details.",
-      ];
-
-      expect(recommendations[0]).toContain("ALERT");
-      expect(recommendations[0]).toContain("unresolved");
+    it('does not flag an amount mismatch within the FX tolerance', () => {
+      const withinTolerance = reconcileThreeWay(
+        makeInput({
+          anchorTransactions: [
+            makeAnchorTx({
+              // 150000 * (1 - 0.005) = 149250 -> within 50 bps tolerance
+              amountOut: '149250.00',
+            }),
+          ],
+        }),
+      );
+      expect(withinTolerance.breaks).toHaveLength(0);
     });
   });
 
-  describe("Conflict Logging for Operator Review", () => {
-    it("prepares conflicts for database insertion", () => {
-      const batch: ReconciliationBatch = {
-        totalRecords: 1,
-        inconsistentRecords: [
-          {
-            recordHash: "hash1",
-            attestationExists: false,
-            payoutStatus: "paid",
-            isInconsistent: true,
-          },
-        ],
-        paidButNotVerified: [
-          {
-            recordHash: "hash1",
-            attestationExists: false,
-            payoutStatus: "paid",
-            isInconsistent: true,
-          },
-        ],
-        verifiedButNotPaid: [],
-        revokedButPaid: [],
-        expiredButPaid: [],
-        addressMismatchRecords: [],
-      };
-
-      const conflicts = batch.paidButNotVerified.map((record) => ({
-        record_hash: record.recordHash,
-        conflict_type: "paid_without_attestation",
-        previous_state: {
-          payoutStatus: record.payoutStatus,
-        },
-        current_state: {
-          attestationExists: record.attestationExists,
-        },
-      }));
-
-      expect(conflicts.length).toBe(1);
-      expect(conflicts[0].conflict_type).toBe("paid_without_attestation");
-      expect(conflicts[0].record_hash).toBe("hash1");
+  describe('refunded', () => {
+    beforeEach(() => {
+      result = reconcileThreeWay(
+        makeInput({
+          anchorTransactions: [
+            makeAnchorTx({
+              status: 'refunded',
+            }),
+          ],
+        }),
+      );
     });
 
-    it("batch insert is idempotent (duplicate conflicts skipped)", () => {
-      // When logReconciliationConflicts is called multiple times,
-      // duplicate conflicts (same record_hash + conflict_type) are ignored
-      // via unique constraint violations (error code 23505).
+    it('detects a break when the anchor transaction was refunded', () => {
+      expect(result.breaks).toHaveLength(1);
+      const brk = result.breaks[0];
+      expect(brk.category).toBe(BreakCategory.REFUNDED);
+    });
 
-      const conflictA = {
-        record_hash: "hash1",
-        conflict_type: "paid_without_attestation",
-      };
-
-      const conflictB = {
-        record_hash: "hash1",
-        conflict_type: "paid_without_attestation",
-      };
-
-      // In the database, attempting to insert both would violate the
-      // unique constraint on (record_hash, conflict_type).
-      expect(conflictA.record_hash).toBe(conflictB.record_hash);
-      expect(conflictA.conflict_type).toBe(conflictB.conflict_type);
+    it('links the refunded break to the anchor transaction', () => {
+      const brk = result.breaks[0];
+      expect(brk.anchorTransactionId).toBe('anchor-tx-1');
+      expect(brk.stellarTxHash).toBe('hash-1');
     });
   });
 
-  describe("Operator Reconciliation Workflow", () => {
-    it("operator marks conflict resolved", () => {
-      const conflictId = "conflict-uuid";
-      const resolutionNotes =
-        "Verified CHW address mismatch was due to temporary provider lag. Reorg reconciled.";
-
-      // In the real workflow, operator calls:
-      // reconcileConflictingRecord(conflictId, resolutionNotes)
-      // which updates conflicting_observations.resolved = true
-
-      expect(resolutionNotes.length).toBeGreaterThan(0);
-      expect(conflictId).toBeDefined();
+  describe('duplicate', () => {
+    beforeEach(() => {
+      result = reconcileThreeWay(
+        makeInput({
+          anchorTransactions: [
+            makeAnchorTx({ anchorTransactionId: 'anchor-tx-1' }),
+            makeAnchorTx({ anchorTransactionId: 'anchor-tx-2' }),
+          ],
+        }),
+      );
     });
 
-    it("dashboard shows unresolved conflicts only", () => {
-      const conflicts = [
-        { id: "c1", resolved: false, conflictType: "revoked_attestation" },
-        { id: "c2", resolved: true, conflictType: "paid_without_attestation" },
-        { id: "c3", resolved: false, conflictType: "address_mismatch" },
-      ];
-
-      const unresolved = conflicts.filter((c) => !c.resolved);
-
-      expect(unresolved.length).toBe(2);
-      expect(unresolved.map((c) => c.id)).toEqual(["c1", "c3"]);
-    });
-  });
-
-  describe("Idempotency and Safety", () => {
-    it("reconcileAll can run multiple times without state change", () => {
-      // reconcileAll does not modify state, only reads and detects.
-      // Running it twice produces the same output (assuming no new events).
-
-      const batch1: ReconciliationBatch = {
-        totalRecords: 10,
-        inconsistentRecords: [{ recordHash: "h1", isInconsistent: true }],
-        paidButNotVerified: [],
-        verifiedButNotPaid: [],
-        revokedButPaid: [],
-        expiredButPaid: [],
-        addressMismatchRecords: [],
-      };
-
-      const batch2: ReconciliationBatch = {
-        totalRecords: 10,
-        inconsistentRecords: [{ recordHash: "h1", isInconsistent: true }],
-        paidButNotVerified: [],
-        verifiedButNotPaid: [],
-        revokedButPaid: [],
-        expiredButPaid: [],
-        addressMismatchRecords: [],
-      };
-
-      expect(batch1.totalRecords).toBe(batch2.totalRecords);
-      expect(batch1.inconsistentRecords.length).toBe(batch2.inconsistentRecords.length);
+    it('detects a break when multiple anchor records map to the same on-chain hash', () => {
+      const duplicates = result.breaks.filter(
+        (b) => b.category === BreakCategory.DUPLICATE,
+      );
+      expect(duplicates.length).toBeGreaterThanOrEqual(1);
     });
 
-    it("logReconciliationConflicts skips duplicates gracefully", () => {
-      // Duplicate conflicts (same record_hash + conflict_type) are skipped
-      // via unique constraint violation handling (error code 23505).
-      // The function continues without throwing.
-
-      const errorCode = "23505"; // Unique constraint violation
-      expect(errorCode).toBeDefined();
-      // logReconciliationConflicts catches this and logs a warning instead of throwing
+    it('classifies the duplicate break with the shared stellar hash', () => {
+      const dup = result.breaks.find(
+        (b) => b.category === BreakCategory.DUPLICATE,
+      ) as ReconciliationBreak;
+      expect(dup).toBeDefined();
+      expect(dup.stellarTxHash).toBe('hash-1');
     });
 
-    it("reconciliation does not affect indexer state", () => {
-      // reconcileAll and reconcileRecord are read-only operations.
-      // They query evidence tables but do not modify cursors or checkpoints.
-
-      // The indexer maintains:
-      // - stellar_indexer_cursors (for pagination)
-      // - ledger_checkpoints (for finality)
-      // - chw_payouts (for payout state)
-
-      // Reconciliation only reads and logs to conflicting_observations.
-
-      expect(true).toBe(true); // Placeholder for architectural assertion
+    it('does not flag a duplicate when anchor records are distinct', () => {
+      const distinct = reconcileThreeWay(
+        makeInput({
+          ledgerEntries: [
+            makeLedgerEntry({ id: 'ledger-1', stellarTxHash: 'hash-1' }),
+            makeLedgerEntry({ id: 'ledger-2', stellarTxHash: 'hash-2' }),
+          ],
+          onChainTransactions: [
+            makeOnChainTx({ hash: 'hash-1' }),
+            makeOnChainTx({ hash: 'hash-2' }),
+          ],
+          anchorTransactions: [
+            makeAnchorTx({ anchorTransactionId: 'anchor-tx-1', stellarTxHash: 'hash-1' }),
+            makeAnchorTx({ anchorTransactionId: 'anchor-tx-2', stellarTxHash: 'hash-2' }),
+          ],
+        }),
+      );
+      const duplicates = distinct.breaks.filter(
+        (b) => b.category === BreakCategory.DUPLICATE,
+      );
+      expect(duplicates).toHaveLength(0);
     });
   });
 
-  describe("Bulk Reconciliation Scenarios", () => {
-    it("reconciles 1000+ records without blocking", () => {
-      const batch: ReconciliationBatch = {
-        totalRecords: 1000,
-        inconsistentRecords: Array(50)
-          .fill(0)
-          .map((_, i) => ({
-            recordHash: `hash-${i}`,
-            isInconsistent: true,
-          })),
-        paidButNotVerified: Array(20)
-          .fill(0)
-          .map((_, i) => ({
-            recordHash: `paid-no-att-${i}`,
-            isInconsistent: true,
-          })),
-        verifiedButNotPaid: Array(20)
-          .fill(0)
-          .map((_, i) => ({
-            recordHash: `att-no-paid-${i}`,
-            isInconsistent: true,
-          })),
-        revokedButPaid: Array(10)
-          .fill(0)
-          .map((_, i) => ({
-            recordHash: `revoked-paid-${i}`,
-            isInconsistent: true,
-          })),
-        expiredButPaid: [],
-        addressMismatchRecords: [],
-      };
+  describe('multiple break categories in one run', () => {
+    it('classifies each break independently', () => {
+      const multi = reconcileThreeWay(
+        makeInput({
+          ledgerEntries: [
+            makeLedgerEntry({ id: 'ledger-1', stellarTxHash: 'hash-1' }),
+            makeLedgerEntry({ id: 'ledger-2', stellarTxHash: 'hash-2' }),
+            makeLedgerEntry({ id: 'ledger-3', stellarTxHash: 'hash-3' }),
+            makeLedgerEntry({ id: 'ledger-4', stellarTxHash: 'hash-4' }),
+          ],
+          onChainTransactions: [
+            makeOnChainTx({ hash: 'hash-1' }),
+            makeOnChainTx({ hash: 'hash-2' }),
+            makeOnChainTx({ hash: 'hash-3' }),
+            makeOnChainTx({ hash: 'hash-4' }),
+          ],
+          anchorTransactions: [
+            // hash-1: no anchor record -> ON_CHAIN_WITHOUT_ANCHOR_RECORD
+            // hash-2: pending beyond SLA
+            makeAnchorTx({
+              anchorTransactionId: 'anchor-tx-2',
+              stellarTxHash: 'hash-2',
+              status: 'pending',
+              updatedAt: new Date('2025-01-13T12:00:00.000Z'),
+            }),
+            // hash-3: amount mismatch beyond FX tolerance
+            makeAnchorTx({
+              anchorTransactionId: 'anchor-tx-3',
+              stellarTxHash: 'hash-3',
+              amountOut: '100000.00',
+            }),
+            // hash-4: refunded
+            makeAnchorTx({
+              anchorTransactionId: 'anchor-tx-4',
+              stellarTxHash: 'hash-4',
+              status: 'refunded',
+            }),
+          ],
+        }),
+      );
 
-      expect(batch.totalRecords).toBe(1000);
-      expect(batch.inconsistentRecords.length).toBe(50);
-      expect(batch.paidButNotVerified.length).toBe(20);
-    });
-
-    it("detects systematic issues (e.g., all records revoked)", () => {
-      const batch: ReconciliationBatch = {
-        totalRecords: 100,
-        inconsistentRecords: Array(100)
-          .fill(0)
-          .map((_, i) => ({
-            recordHash: `hash-${i}`,
-            revoked: true,
-            payoutStatus: "paid",
-            isInconsistent: true,
-          })),
-        paidButNotVerified: [],
-        verifiedButNotPaid: [],
-        revokedButPaid: Array(100)
-          .fill(0)
-          .map((_, i) => ({
-            recordHash: `hash-${i}`,
-            isInconsistent: true,
-          })),
-        expiredButPaid: [],
-        addressMismatchRecords: [],
-      };
-
-      expect(batch.revokedButPaid.length).toBe(100);
-      // Systematic issue: all records in a cohort are revoked but paid
-      // Suggests contract or indexer state corruption
+      const categories = multi.breaks.map((b) => b.category);
+      expect(categories).toContain(BreakCategory.ON_CHAIN_WITHOUT_ANCHOR_RECORD);
+      expect(categories).toContain(BreakCategory.ANCHOR_PENDING_BEYOND_SLA);
+      expect(categories).toContain(BreakCategory.AMOUNT_MISMATCH_BEYOND_FX_TOLERANCE);
+      expect(categories).toContain(BreakCategory.REFUNDED);
     });
   });
 });
