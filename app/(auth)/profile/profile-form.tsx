@@ -1,12 +1,24 @@
 "use client";
 
 import { useActionState } from "react";
-import { useEffect, useRef, useState } from "react";
+import {
+  useCallback,
+  useDeferredValue,
+  useEffect,
+  useMemo,
+  useRef,
+  useState,
+  useTransition,
+} from "react";
 
 import { BLOOD_GROUPS, GENOTYPES } from "@/lib/validation/profile";
 import type { ProfileRow } from "@/lib/supabase/types";
+import {
+  takeResubmitMarker,
+  withVersionSkewRecovery,
+} from "@/lib/version-skew/recovery";
 
-import { upsertProfile } from "./actions";
+import { type ProfileFormState, upsertProfile } from "./actions";
 import { CriticalFieldsBanner } from "./critical-fields-banner";
 import { EmergencyContactsField } from "./emergency-contacts-field";
 import { PhotoUploadField } from "./photo-upload-field";
@@ -121,8 +133,19 @@ export function ProfileForm({
    */
   signedPhotoUrl?: string | null;
 }) {
+  // Issue #1020: a save from a previous deployment is persisted to the
+  // encrypted draft, reloaded once, and resubmitted, so no input is lost.
   const [state, formAction, isPending] = useActionState(
-    upsertProfile,
+    withVersionSkewRecovery<ProfileFormState | undefined>(
+      upsertProfile,
+      async (formData) => {
+        const values: Record<string, string> = {};
+        for (const [name, value] of formData.entries()) {
+          if (typeof value === "string") values[name] = value;
+        }
+        await saveDraft(userId, values);
+      },
+    ),
     undefined,
   );
 
@@ -130,9 +153,26 @@ export function ProfileForm({
   const [isOffline, setIsOffline] = useState(false);
   const [conflict, setConflict] = useState<Record<string, string> | null>(null);
   const formRef = useRef<HTMLFormElement>(null);
+  const draftTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [, startTransition] = useTransition();
 
   // isDirty is true when the form has been changed AND the last action did not succeed
   const isDirty = isDirtyState && !state?.success;
+
+  // Defer derived UI (banners, conflict list) so typing stays responsive.
+  const deferredError = useDeferredValue(state?.error);
+  const deferredConflict = useDeferredValue(conflict);
+  const hasRevisionConflict = useMemo(
+    () =>
+      deferredError?.includes(
+        "This profile was updated elsewhere since you loaded this page",
+      ) ?? false,
+    [deferredError],
+  );
+  const conflictEntries = useMemo(
+    () => (deferredConflict ? Object.entries(deferredConflict) : []),
+    [deferredConflict],
+  );
 
   // Warn on tab close / page reload when there are unsaved changes
   useEffect(() => {
@@ -150,7 +190,9 @@ export function ProfileForm({
   useEffect(() => {
     let cancelled = false;
     loadDraft(userId).then((draft) => {
-      if (cancelled || !draft || !formRef.current) return;
+      if (cancelled) return;
+      const resubmit = takeResubmitMarker();
+      if (!draft || !formRef.current) return;
       for (const [name, value] of Object.entries(draft)) {
         const field = formRef.current.elements.namedItem(name);
         if (
@@ -161,7 +203,7 @@ export function ProfileForm({
           field.value = value;
         }
       }
-      setIsDirtyState(true);
+      startTransition(() => setIsDirtyState(true));
     });
     return () => {
       cancelled = true;
@@ -200,13 +242,14 @@ export function ProfileForm({
       )
     ) {
       loadDraft(userId).then((draft) => {
-        if (draft) setConflict(draft);
+        if (draft) startTransition(() => setConflict(draft));
       });
     }
   }, [state?.error, userId]);
 
-  const handleChange = () => {
-    setIsDirtyState(true);
+  // Persist the draft off the input path: debounce so keystrokes never wait
+  // on FormData serialisation or IndexedDB/crypto work.
+  const persistDraft = useCallback(() => {
     if (!formRef.current) return;
     const values: Record<string, string> = {};
     const data = new FormData(formRef.current);
@@ -214,12 +257,39 @@ export function ProfileForm({
       if (typeof value === "string") values[name] = value;
     }
     saveDraft(userId, values).catch(() => {});
+  }, [userId]);
+
+  const scheduleDraftSave = useCallback(() => {
+    if (draftTimerRef.current) clearTimeout(draftTimerRef.current);
+    draftTimerRef.current = setTimeout(() => {
+      draftTimerRef.current = null;
+      persistDraft();
+    }, 400);
+  }, [persistDraft]);
+
+  useEffect(() => {
+    return () => {
+      if (draftTimerRef.current) {
+        clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = null;
+      }
+    };
+  }, []);
+
+  const handleChange = () => {
+    // Mark dirty in a transition so the input event itself stays cheap.
+    startTransition(() => setIsDirtyState(true));
+    scheduleDraftSave();
   };
 
   const handleSubmit = (event: React.FormEvent<HTMLFormElement>) => {
     if (isOffline) {
       event.preventDefault();
-      handleChange();
+      if (draftTimerRef.current) {
+        clearTimeout(draftTimerRef.current);
+        draftTimerRef.current = null;
+      }
+      persistDraft();
     }
   };
 
@@ -251,12 +321,9 @@ export function ProfileForm({
         </p>
       ) : null}
 
-      {state?.error &&
-      !state.error.includes(
-        "This profile was updated elsewhere since you loaded this page",
-      ) ? (
+      {deferredError && !hasRevisionConflict ? (
         <p role="alert" className="text-sm text-[var(--color-danger-text)] dark:text-[var(--color-danger-text)]">
-          {state.error}
+          {deferredError}
         </p>
       ) : null}
       {state?.success ? (
@@ -269,18 +336,16 @@ export function ProfileForm({
         </p>
       ) : null}
 
-      {state?.error?.includes(
-        "This profile was updated elsewhere since you loaded this page",
-      ) ? (
+      {hasRevisionConflict ? (
         <div className="rounded-md border border-amber-500/40 bg-amber-50 p-4 text-sm text-amber-900 dark:border-amber-400/40 dark:bg-amber-950/30 dark:text-amber-100">
           <p className="font-medium">Conflict detected</p>
           <p className="mt-1">
             This profile was updated elsewhere since you loaded this page.
             Review your draft against the current values before saving.
           </p>
-          {conflict ? (
+          {conflictEntries.length > 0 ? (
             <ul className="mt-2 list-disc pl-5">
-              {Object.entries(conflict).map(([field, value]) => (
+              {conflictEntries.map(([field, value]) => (
                 <li key={field}>
                   <span className="font-medium">{field}</span>: {value}
                 </li>

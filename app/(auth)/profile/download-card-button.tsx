@@ -1,5 +1,7 @@
 "use client";
 
+import { useState } from "react";
+
 export function DownloadCardButton({
   cardUrl,
   card,
@@ -26,9 +28,12 @@ export function DownloadCardButton({
 }) {
   // Issue #773: a server-generated, tagged (PDF/UA) PDF replaces the
   // browser-printed HTML window, which produced untagged PDFs.
+  const [errorMessage, setErrorMessage] = useState<string | null>(null);
+
   const handleDownload = async () => {
     const { record_updated_at: _updatedAt, ...visible } = card;
     void _updatedAt;
+    setErrorMessage(null);
     const res = await fetch(
       format === "large-print"
         ? "/api/card/pdf?format=large-print"
@@ -39,7 +44,14 @@ export function DownloadCardButton({
         body: JSON.stringify({ card: visible, cardUrl, cardPin }),
       },
     );
-    if (!res.ok) return;
+    if (!res.ok) {
+      // Issue #1030: a 429 explains the cost-budget wait rather than failing silently.
+      const data = await res.json().catch(() => null);
+      setErrorMessage(
+        data?.error ?? "Could not download the card. Please try again.",
+      );
+      return;
+    }
     const url = URL.createObjectURL(await res.blob());
     const link = document.createElement("a");
     link.href = url;
@@ -52,12 +64,19 @@ export function DownloadCardButton({
   };
 
   return (
-    <button
-      type="button"
-      onClick={handleDownload}
-      className="flex h-11 items-center justify-center rounded-full bg-zinc-950 px-6 text-base font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-50 dark:text-zinc-950 dark:hover:bg-zinc-200"
-    >
-      Download card
-    </button>
+    <>
+      <button
+        type="button"
+        onClick={handleDownload}
+        className="flex h-11 items-center justify-center rounded-full bg-zinc-950 px-6 text-base font-medium text-white transition-colors hover:bg-zinc-800 disabled:opacity-50 dark:bg-zinc-50 dark:text-zinc-950 dark:hover:bg-zinc-200"
+      >
+        Download card
+      </button>
+      {errorMessage ? (
+        <p role="alert" className="mt-2 text-sm text-red-700 dark:text-red-400">
+          {errorMessage}
+        </p>
+      ) : null}
+    </>
   );
 }

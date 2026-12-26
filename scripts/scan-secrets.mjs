@@ -25,11 +25,53 @@
 import { execFileSync, execSync } from "node:child_process";
 import { readFileSync, existsSync } from "node:fs";
 
+// ── Partner API key checksum ─────────────────────────────────────────────────
+//
+// Mirrors lib/security/partner-keys.ts: `lfy_live_<30 base62>_<6 base62>`,
+// where the last segment is the CRC-32 of everything before the final `_`.
+// A random string with the prefix fails this check, so the scanner only
+// reports keys that could be real.
+
+const BASE62 = "0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz";
+
+const CRC32_TABLE = (() => {
+  const table = new Uint32Array(256);
+  for (let n = 0; n < 256; n++) {
+    let c = n;
+    for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1;
+    table[n] = c >>> 0;
+  }
+  return table;
+})();
+
+function crc32(input) {
+  let crc = 0xffffffff;
+  for (const byte of Buffer.from(input, "utf8")) {
+    crc = CRC32_TABLE[(crc ^ byte) & 0xff] ^ (crc >>> 8);
+  }
+  return (crc ^ 0xffffffff) >>> 0;
+}
+
+function base62Decode(text) {
+  let value = 0;
+  for (const ch of text) value = value * 62 + BASE62.indexOf(ch);
+  return value;
+}
+
+function isValidPartnerKeyChecksum(key) {
+  const match = /^lfy_live_([0-9A-Za-z]{30})_([0-9A-Za-z]{6})$/.exec(key);
+  if (!match) return false;
+  const [, random, checksum] = match;
+  const claimed = base62Decode(checksum);
+  return claimed <= 0xffffffff && claimed === crc32(`lfy_live_${random}`);
+}
+
 // ── Secret patterns ──────────────────────────────────────────────────────────
 //
 // Each entry has:
 //   id       – short slug used in the report
 //   pattern  – RegExp tested against each non-blank, non-ignored line
+//   validate – optional (match) => boolean; a match is reported only if true
 //   description – human-readable description shown on a match
 //
 // Deliberately conservative: we match high-entropy literals, not variable
@@ -37,6 +79,15 @@ import { readFileSync, existsSync } from "node:fs";
 // ---------------------------------------------------------------------------
 
 const PATTERNS = [
+  // Lafiya partner API keys (lfy_live_…). Checksum-validated so only
+  // well-formed keys are reported, matching the format GitHub scans for.
+  {
+    id: "partner-api-key",
+    pattern: /\blfy_live_[0-9A-Za-z]{30}_[0-9A-Za-z]{6}\b/,
+    validate: (match) => isValidPartnerKeyChecksum(match),
+    description: "Lafiya partner API key (lfy_live_…) with a valid checksum",
+  },
+
   // Supabase service-role JWTs (eyJ prefix, role=service_role in the payload)
   {
     id: "supabase-service-role-jwt",
@@ -205,9 +256,11 @@ function scanFile(filePath) {
     if (/scan-secrets-ignore/.test(line)) continue;
 
     for (const p of PATTERNS) {
-      if (!p.pattern.test(line)) continue;
+      const match = p.pattern.exec(line);
+      if (!match) continue;
       // For patterns with a contextPattern, require additional context
       if (p.contextPattern && !p.contextPattern.test(line)) continue;
+      if (p.validate && !p.validate(match[0])) continue;
       findings.push({
         file: filePath,
         line: i + 1,

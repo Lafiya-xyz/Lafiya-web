@@ -13,4 +13,9 @@ export type Attestation = {
   expiry?: number;
   /** Optional revocation flag. */
   revoked?: boolean;
+  /**
+   * Canonicalization version the recordHash was computed under (issue #1052).
+   * Absent on attestations made before versioning; those are v1.
+   */
+  canonicalizationVersion?: number;
 };

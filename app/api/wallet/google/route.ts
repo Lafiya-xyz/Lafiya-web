@@ -1,5 +1,6 @@
 import { NextResponse } from "next/server";
 
+import { consumeOperationCost, costBudgetDenied } from "@/lib/gcra-limit";
 import { logError } from "@/lib/logging/logger";
 import { createClient } from "@/lib/supabase/server";
 import {
@@ -52,6 +53,12 @@ export async function POST(request: Request) {
         { error: "capabilityUrl (string) is required." },
         { status: 400 },
       );
+    }
+
+    // Issue #1030: shares the account's cost budget with the Apple pass.
+    const limit = await consumeOperationCost("wallet-google", user.id);
+    if (!limit.allowed) {
+      return costBudgetDenied(limit);
     }
 
     const saveUrl = await generateGoogleWalletSaveUrl(capabilityUrl);

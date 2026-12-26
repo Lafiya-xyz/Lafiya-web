@@ -179,560 +179,30 @@ export interface LedgerReconciliationResult {
 }
 
 /**
- * Break categories for three-way reconciliation (issue #1062): internal
- * ledger entry <-> on-chain transaction <-> anchor transaction/statement.
+ * Result of the period close gate (issue #1067): a period may only be closed
+ * when reconciliation is clean, or when every unreconciled break has been
+ * explicitly acknowledged by an operator.
  */
-export type ThreeWayBreakCategory =
-  | "onchain_without_anchor_record"
-  | "anchor_pending_beyond_sla"
-  | "amount_mismatch_beyond_fx_tolerance"
-  | "refunded"
-  | "duplicate";
+export interface PeriodCloseGateResult {
+  /** True when reconciliation is clean and no acknowledgement is required. */
+  clean: boolean;
+  /** True when the period may be closed (clean, or all breaks acknowledged). */
+  canClose: boolean;
+  /** Unreconciled breaks that still block the close. */
+  unacknowledgedBreaks: string[];
+  /** Breaks that were already acknowledged for this period. */
+  acknowledgedBreaks: string[];
+  /** Underlying ledger reconciliation snapshot. */
+  reconciliation: LedgerReconciliationResult;
+}
 
-export interface ThreeWayBreak {
-  /** Stable key for the break, used for dedupe and operator assignment. */
+/** An operator acknowledgement of an unreconciled break for a period. */
+export interface BreakAcknowledgement {
+  periodId: string;
   breakKey: string;
-  category: ThreeWayBreakCategory;
-  obligationId?: string | null;
-  anchorTransactionId?: string | null;
-  stellarTransactionHash?: string | null;
-  /** Amounts in stroops (on-chain) and minor units (anchor statement). */
-  ledgerAmountStroops?: string | null;
-  onchainAmountStroops?: string | null;
-  anchorAmountMinor?: string | null;
-  /** ISO timestamp the break was first observed, used for ageing. */
-  firstSeenAt: string;
-  /** Age in hours at the time of the reconciliation run. */
-  ageHours: number;
-  /** True when the break has exceeded the configured SLA. */
-  slaBreached: boolean;
-  assignedTo?: string | null;
-  disputeId?: string | null;
-  details: Record<string, unknown>;
-}
-
-export interface ThreeWayReconciliationOptions {
-  /** SLA in hours before a pending anchor transaction is a break. */
-  pendingSlaHours?: number;
-  /** FX tolerance in basis points (1 bp = 0.01%). */
-  fxToleranceBps?: number;
-  /** Operator to assign newly created breaks to. */
-  assignTo?: string | null;
-  /** When true, open a CHW dispute for each new break. */
-  linkDisputes?: boolean;
-  /** When true, alert payouts on-call for SLA-breached breaks. */
-  alertOnSlaBreach?: boolean;
-  /** Clock injection for deterministic tests. */
-  now?: Date;
-}
-
-export interface ThreeWayReconciliationResult {
-  runId: string;
-  startedAt: string;
-  finishedAt: string;
-  breaks: ThreeWayBreak[];
-  counts: Record<ThreeWayBreakCategory, number>;
-  slaBreachedCount: number;
-  /** Signed payload suitable for inclusion in funder reports. */
-  signedReport?: string | null;
-}
-
-const DEFAULT_PENDING_SLA_HOURS = 24;
-const DEFAULT_FX_TOLERANCE_BPS = 50;
-
-function bpsDiff(actual: bigint, expected: bigint): number {
-  if (expected === 0n) return actual === 0n ? 0 : Number.MAX_SAFE_INTEGER;
-  const diff = actual > expected ? actual - expected : expected - actual;
-  // Scale to basis points without floating point loss for typical amounts.
-  return Number((diff * 10_000n) / expected);
-}
-
-function hoursBetween(fromIso: string, now: Date): number {
-  const from = new Date(fromIso).getTime();
-  if (Number.isNaN(from)) return 0;
-  return Math.max(0, (now.getTime() - from) / 3_600_000);
-}
-
-/**
- * Three-way reconciliation (issue #1062).
- *
- * Compares the internal payout ledger entry, the on-chain Stellar transaction
- * and the anchor off-ramp transaction/statement, and classifies every break.
- * Read-only with respect to ledger state; breaks are persisted to
- * `anchor_reconciliation_breaks` for the operator view and dispute linkage.
- */
-export class ThreeWayReconciliationEngine {
-  private readonly anchorClient: AnchorTransactionClient;
-
-  constructor(
-    private readonly client: SupabaseClient<Database> = createWorkloadClient(
-      "payout_indexer",
-    ),
-    anchorClient?: AnchorTransactionClient,
-  ) {
-    this.anchorClient = anchorClient ?? new AnchorTransactionClient();
-  }
-
-  /**
-   * Ingest anchor transaction status (SEP-24/31 `GET /transactions`) and
-   * settlement statements into the normalized `anchor_transactions` table,
-   * keyed on anchor transaction id and Stellar transaction hash.
-   */
-  async ingestAnchorTransactions(
-    anchorId: string,
-    records: AnchorTransactionRecord[],
-  ): Promise<number> {
-    if (records.length === 0) return 0;
-
-    const rows = records.map((record) => ({
-      anchor_id: anchorId,
-      anchor_transaction_id: record.id,
-      stellar_transaction_hash: record.stellarTransactionHash ?? null,
-      status: record.status,
-      kind: record.kind ?? null,
-      amount_minor: record.amountMinor ?? null,
-      asset_code: record.assetCode ?? null,
-      fiat_currency: record.fiatCurrency ?? null,
-      fiat_amount_minor: record.fiatAmountMinor ?? null,
-      statement_reference: record.statementReference ?? null,
-      updated_at: record.updatedAt ?? new Date().toISOString(),
-    }));
-
-    const { error } = await this.client
-      .from("anchor_transactions")
-      .upsert(rows, { onConflict: "anchor_id,anchor_transaction_id" });
-
-    if (error) {
-      throw new Error(`upsert anchor_transactions: ${error.message}`);
-    }
-
-    logInfo("Ingested anchor transactions", {
-      anchorId,
-      count: rows.length,
-    });
-
-    return rows.length;
-  }
-
-  /**
-   * Fetch the latest status for the given anchor transactions from the anchor
-   * and ingest it. Failures for a single anchor are logged and skipped so one
-   * unresponsive anchor does not stall the daily run.
-   */
-  async refreshAnchorTransactions(
-    anchorId: string,
-    anchorTransactionIds: string[],
-  ): Promise<number> {
-    if (anchorTransactionIds.length === 0) return 0;
-    try {
-      const records = await this.anchorClient.getTransactions(
-        anchorId,
-        anchorTransactionIds,
-      );
-      return await this.ingestAnchorTransactions(anchorId, records);
-    } catch (error) {
-      logWarn("Failed to refresh anchor transactions", {
-        anchorId,
-        error: error instanceof Error ? error.message : String(error),
-      });
-      return 0;
-    }
-  }
-
-  /**
-   * Run the three-way reconciliation pass and persist classified breaks.
-   */
-  async reconcileThreeWay(
-    options: ThreeWayReconciliationOptions = {},
-  ): Promise<ThreeWayReconciliationResult> {
-    const now = options.now ?? new Date();
-    const pendingSlaHours = options.pendingSlaHours ?? DEFAULT_PENDING_SLA_HOURS;
-    const fxToleranceBps = options.fxToleranceBps ?? DEFAULT_FX_TOLERANCE_BPS;
-    const startedAt = now.toISOString();
-    const runId = `twr_${now.getTime()}`;
-
-    const { data: ledgerRows, error: ledgerError } = await this.client
-      .from("payout_obligations")
-      .select(
-        "id, amount_stroops, transaction_hash, anchor_transaction_id, created_at",
-      );
-
-    if (ledgerError) {
-      throw new Error(`fetch payout_obligations: ${ledgerError.message}`);
-    }
-
-    const { data: onchainRows, error: onchainError } = await this.client
-      .from("payout_evidence")
-      .select("transaction_hash, amount_stroops, ledger_number, observed_at");
-
-    if (onchainError) {
-      throw new Error(`fetch payout_evidence: ${onchainError.message}`);
-    }
-
-    const { data: anchorRows, error: anchorError } = await this.client
-      .from("anchor_transactions")
-      .select("*");
-
-    if (anchorError) {
-      throw new Error(`fetch anchor_transactions: ${anchorError.message}`);
-    }
-
-    const anchorByTxId = new Map<string, any>();
-    const anchorByStellarHash = new Map<string, any[]>();
-    for (const row of anchorRows || []) {
-      anchorByTxId.set(row.anchor_transaction_id, row);
-      if (row.stellar_transaction_hash) {
-        const list = anchorByStellarHash.get(row.stellar_transaction_hash) ?? [];
-        list.push(row);
-        anchorByStellarHash.set(row.stellar_transaction_hash, list);
-      }
-    }
-
-    const onchainByHash = new Map<string, any>();
-    for (const row of onchainRows || []) {
-      onchainByHash.set(row.transaction_hash, row);
-    }
-
-    const breaks: ThreeWayBreak[] = [];
-    const seenKeys = new Set<string>();
-
-    const pushBreak = (b: Omit<ThreeWayBreak, "breakKey" | "ageHours" | "slaBreached">) => {
-      const breakKey = `${b.category}:${b.obligationId ?? ""}:${b.anchorTransactionId ?? ""}:${b.stellarTransactionHash ?? ""}`;
-      if (seenKeys.has(breakKey)) return;
-      seenKeys.add(breakKey);
-      const ageHours = hoursBetween(b.firstSeenAt, now);
-      breaks.push({
-        ...b,
-        breakKey,
-        ageHours,
-        slaBreached: ageHours > pendingSlaHours,
-      });
-    };
-
-    // 1. On-chain without anchor record.
-    for (const ledger of ledgerRows || []) {
-      const txHash = ledger.transaction_hash as string | null;
-      if (!txHash) continue;
-      const onchain = onchainByHash.get(txHash);
-      if (!onchain) continue;
-      const anchorMatches = anchorByStellarHash.get(txHash) ?? [];
-      if (anchorMatches.length === 0) {
-        pushBreak({
-          category: "onchain_without_anchor_record",
-          obligationId: ledger.id,
-          anchorTransactionId: ledger.anchor_transaction_id ?? null,
-          stellarTransactionHash: txHash,
-          ledgerAmountStroops: String(ledger.amount_stroops),
-          onchainAmountStroops: String(onchain.amount_stroops),
-          anchorAmountMinor: null,
-          firstSeenAt: onchain.observed_at ?? ledger.created_at ?? startedAt,
-          assignedTo: options.assignTo ?? null,
-          disputeId: null,
-          details: { reason: "no anchor transaction for stellar hash" },
-        });
-      }
-    }
-
-    // 2. Anchor pending beyond SLA, 3. amount mismatch, 4. refunded, 5. duplicate.
-    for (const anchor of anchorRows || []) {
-      const status = anchor.status as AnchorTransactionStatus;
-      const stellarHash = anchor.stellar_transaction_hash as string | null;
-      const onchain = stellarHash ? onchainByHash.get(stellarHash) : undefined;
-      const ledger = (ledgerRows || []).find(
-        (row: any) =>
-          row.anchor_transaction_id === anchor.anchor_transaction_id ||
-          (stellarHash && row.transaction_hash === stellarHash),
-      );
-
-      const firstSeenAt =
-        anchor.updated_at ?? ledger?.created_at ?? startedAt;
-
-      if (status === "pending" || status === "incomplete") {
-        const ageHours = hoursBetween(firstSeenAt, now);
-        if (ageHours > pendingSlaHours) {
-          pushBreak({
-            category: "anchor_pending_beyond_sla",
-            obligationId: ledger?.id ?? null,
-            anchorTransactionId: anchor.anchor_transaction_id,
-            stellarTransactionHash: stellarHash,
-            ledgerAmountStroops: ledger ? String(ledger.amount_stroops) : null,
-            onchainAmountStroops: onchain ? String(onchain.amount_stroops) : null,
-            anchorAmountMinor: anchor.amount_minor ?? null,
-            firstSeenAt,
-            assignedTo: options.assignTo ?? null,
-            disputeId: null,
-            details: { status, pendingSlaHours },
-          });
-        }
-      }
-
-      if (status === "refunded" || status === "returned") {
-        pushBreak({
-          category: "refunded",
-          obligationId: ledger?.id ?? null,
-          anchorTransactionId: anchor.anchor_transaction_id,
-          stellarTransactionHash: stellarHash,
-          ledgerAmountStroops: ledger ? String(ledger.amount_stroops) : null,
-          onchainAmountStroops: onchain ? String(onchain.amount_stroops) : null,
-          anchorAmountMinor: anchor.amount_minor ?? null,
-          firstSeenAt,
-          assignedTo: options.assignTo ?? null,
-          disputeId: null,
-          details: { status },
-        });
-      }
-
-      if (onchain && anchor.amount_minor != null) {
-        const expected = BigInt(onchain.amount_stroops);
-        const actual = BigInt(anchor.amount_minor);
-        const diffBps = bpsDiff(actual, expected);
-        if (diffBps > fxToleranceBps) {
-          pushBreak({
-            category: "amount_mismatch_beyond_fx_tolerance",
-            obligationId: ledger?.id ?? null,
-            anchorTransactionId: anchor.anchor_transaction_id,
-            stellarTransactionHash: stellarHash,
-            ledgerAmountStroops: ledger ? String(ledger.amount_stroops) : null,
-            onchainAmountStroops: String(onchain.amount_stroops),
-            anchorAmountMinor: String(anchor.amount_minor),
-            firstSeenAt,
-            assignedTo: options.assignTo ?? null,
-            disputeId: null,
-            details: { diffBps, fxToleranceBps },
-          });
-        }
-      }
-    }
-
-    // Duplicate anchor records for the same Stellar transaction hash.
-    for (const [hash, list] of anchorByStellarHash.entries()) {
-      if (list.length > 1) {
-        const first = list[0];
-        pushBreak({
-          category: "duplicate",
-          obligationId: null,
-          anchorTransactionId: first.anchor_transaction_id,
-          stellarTransactionHash: hash,
-          ledgerAmountStroops: null,
-          onchainAmountStroops: onchainByHash.get(hash)
-            ? String(onchainByHash.get(hash).amount_stroops)
-            : null,
-          anchorAmountMinor: first.amount_minor ?? null,
-          firstSeenAt: first.updated_at ?? startedAt,
-          assignedTo: options.assignTo ?? null,
-          disputeId: null,
-          details: {
-            anchorTransactionIds: list.map((r) => r.anchor_transaction_id),
-          },
-        });
-      }
-    }
-
-    // Persist breaks for the operator view (ageing + assignment).
-    if (breaks.length > 0) {
-      const { error: upsertError } = await this.client
-        .from("anchor_reconciliation_breaks")
-        .upsert(
-          breaks.map((b) => ({
-            break_key: b.breakKey,
-            category: b.category,
-            obligation_id: b.obligationId ?? null,
-            anchor_transaction_id: b.anchorTransactionId ?? null,
-            stellar_transaction_hash: b.stellarTransactionHash ?? null,
-            ledger_amount_stroops: b.ledgerAmountStroops ?? null,
-            onchain_amount_stroops: b.onchainAmountStroops ?? null,
-            anchor_amount_minor: b.anchorAmountMinor ?? null,
-            first_seen_at: b.firstSeenAt,
-            age_hours: b.ageHours,
-            sla_breached: b.slaBreached,
-            assigned_to: b.assignedTo ?? null,
-            dispute_id: b.disputeId ?? null,
-            details: b.details,
-            run_id: runId,
-          })),
-          { onConflict: "break_key" },
-        );
-
-      if (upsertError) {
-        logWarn("Failed to persist reconciliation breaks", {
-          error: upsertError.message,
-        });
-      }
-    }
-
-    // Link breaks to the CHW dispute workflow automatically.
-    if (options.linkDisputes !== false) {
-      for (const b of breaks) {
-        if (!b.obligationId) continue;
-        try {
-          const disputeId = await openDisputeForBreak(this.client, {
-            obligationId: b.obligationId,
-            breakKey: b.breakKey,
-            category: b.category,
-            details: b.details,
-          });
-          b.disputeId = disputeId;
-        } catch (error) {
-          logWarn("Failed to open dispute for reconciliation break", {
-            breakKey: b.breakKey,
-            error: error instanceof Error ? error.message : String(error),
-          });
-        }
-      }
-    }
-
-    const slaBreached = breaks.filter((b) => b.slaBreached);
-
-    // Alert payouts on-call for SLA-breached breaks.
-    if (options.alertOnSlaBreach !== false && slaBreached.length > 0) {
-      try {
-        await alertPayoutsOnCall({
-          runId,
-          breached: slaBreached.map((b) => ({
-            breakKey: b.breakKey,
-            category: b.category,
-            ageHours: b.ageHours,
-            obligationId: b.obligationId ?? null,
-            anchorTransactionId: b.anchorTransactionId ?? null,
-          })),
-        });
-      } catch (error) {
-        logWarn("Failed to alert payouts on-call", {
-          error: error instanceof Error ? error.message : String(error),
-        });
-      }
-    }
-
-    const counts: Record<ThreeWayBreakCategory, number> = {
-      onchain_without_anchor_record: 0,
-      anchor_pending_beyond_sla: 0,
-      amount_mismatch_beyond_fx_tolerance: 0,
-      refunded: 0,
-      duplicate: 0,
-    };
-    for (const b of breaks) counts[b.category] += 1;
-
-    const finishedAt = new Date().toISOString();
-
-    // Include reconciliation output in signed funder reports.
-    let signedReport: string | null = null;
-    try {
-      signedReport = await signFunderReport({
-        runId,
-        startedAt,
-        finishedAt,
-        counts,
-        slaBreachedCount: slaBreached.length,
-        breaks: breaks.map((b) => ({
-          breakKey: b.breakKey,
-          category: b.category,
-          obligationId: b.obligationId ?? null,
-          anchorTransactionId: b.anchorTransactionId ?? null,
-          stellarTransactionHash: b.stellarTransactionHash ?? null,
-          ageHours: b.ageHours,
-          slaBreached: b.slaBreached,
-        })),
-      });
-    } catch (error) {
-      logWarn("Failed to sign funder report", {
-        error: error instanceof Error ? error.message : String(error),
-      });
-    }
-
-    logInfo("Three-way reconciliation pass complete", {
-      runId,
-      breakCount: breaks.length,
-      counts,
-      slaBreachedCount: slaBreached.length,
-    });
-
-    return {
-      runId,
-      startedAt,
-      finishedAt,
-      breaks,
-      counts,
-      slaBreachedCount: slaBreached.length,
-      signedReport,
-    };
-  }
-
-  /**
-   * Daily leased reconciliation job (issue #1062). Acquires a lease row so
-   * only one worker runs the pass per day, refreshes anchor statuses, then
-   * runs three-way reconciliation. Returns null when the lease is held by
-   * another worker.
-   */
-  async runDailyLeasedReconciliation(
-    options: ThreeWayReconciliationOptions & {
-      leaseOwner: string;
-      leaseTtlSeconds?: number;
-    },
-  ): Promise<ThreeWayReconciliationResult | null> {
-    const leaseTtlSeconds = options.leaseTtlSeconds ?? 3600;
-    const now = options.now ?? new Date();
-    const leaseKey = "three_way_reconciliation";
-
-    const { data: lease, error: leaseError } = await this.client
-      .from("reconciliation_leases")
-      .select("owner, expires_at")
-      .eq("lease_key", leaseKey)
-      .maybeSingle();
-
-    if (leaseError) {
-      throw new Error(`fetch reconciliation lease: ${leaseError.message}`);
-    }
-
-    if (
-      lease &&
-      lease.owner !== options.leaseOwner &&
-      new Date(lease.expires_at).getTime() > now.getTime()
-    ) {
-      logInfo("Reconciliation lease held by another worker", {
-        owner: lease.owner,
-        expiresAt: lease.expires_at,
-      });
-      return null;
-    }
-
-    const expiresAt = new Date(
-      now.getTime() + leaseTtlSeconds * 1000,
-    ).toISOString();
-
-    const { error: acquireError } = await this.client
-      .from("reconciliation_leases")
-      .upsert(
-        {
-          lease_key: leaseKey,
-          owner: options.leaseOwner,
-          expires_at: expiresAt,
-          acquired_at: now.toISOString(),
-        },
-        { onConflict: "lease_key" },
-      );
-
-    if (acquireError) {
-      throw new Error(`acquire reconciliation lease: ${acquireError.message}`);
-    }
-
-    // Refresh anchor statuses for transactions we know about.
-    const { data: pendingAnchors } = await this.client
-      .from("anchor_transactions")
-      .select("anchor_id, anchor_transaction_id")
-      .in("status", ["pending", "incomplete"]);
-
-    const byAnchor = new Map<string, string[]>();
-    for (const row of pendingAnchors || []) {
-      const list = byAnchor.get(row.anchor_id) ?? [];
-      list.push(row.anchor_transaction_id);
-      byAnchor.set(row.anchor_id, list);
-    }
-    for (const [anchorId, ids] of byAnchor.entries()) {
-      await this.refreshAnchorTransactions(anchorId, ids);
-    }
-
-    return this.reconcileThreeWay(options);
-  }
+  acknowledgedBy: string;
+  reason?: string;
+  acknowledgedAt?: string;
 }
 
 /**
@@ -1029,6 +499,134 @@ export class ReconciliationEngine {
       logError("Double-entry ledger reconciliation pass failed", error);
       throw error;
     }
+  }
+
+  /**
+   * Period close gate (issue #1067): evaluates whether an accounting period
+   * may be closed. Reconciliation must be clean; otherwise every unreconciled
+   * break must have an explicit operator acknowledgement recorded for the
+   * period. Read-only: never mutates ledger or period state.
+   */
+  async checkPeriodCloseGate(
+    periodId: string,
+  ): Promise<PeriodCloseGateResult> {
+    const reconciliation = await this.reconcileLedger();
+
+    // Derive stable break keys from the reconciliation snapshot so that
+    // acknowledgements survive re-runs of the reconciliation pass.
+    const breaks: string[] = [];
+    for (const journal of reconciliation.unbalancedJournals) {
+      breaks.push(`unbalanced_journal:${journal.journalId}`);
+    }
+    for (const discrepancy of reconciliation.discrepancies) {
+      if (discrepancy.startsWith("chw_payable")) {
+        breaks.push("discrepancy:chw_payable");
+      } else if (discrepancy.startsWith("chw_settled")) {
+        breaks.push("discrepancy:chw_settled");
+      } else if (!discrepancy.includes("journal(s) do not balance")) {
+        breaks.push(`discrepancy:${discrepancy}`);
+      }
+    }
+
+    const clean = breaks.length === 0;
+
+    let acknowledgedBreaks: string[] = [];
+    if (!clean) {
+      const { data: acks, error: acksError } = await this.client
+        .from("period_break_acknowledgements")
+        .select("break_key")
+        .eq("period_id", periodId);
+
+      if (acksError) {
+        throw new Error(
+          `fetch period_break_acknowledgements: ${acksError.message}`,
+        );
+      }
+
+      const ackSet = new Set(
+        (acks || []).map((row: any) => row.break_key as string),
+      );
+      acknowledgedBreaks = breaks.filter((key) => ackSet.has(key));
+    }
+
+    const unacknowledgedBreaks = breaks.filter(
+      (key) => !acknowledgedBreaks.includes(key),
+    );
+
+    const result: PeriodCloseGateResult = {
+      clean,
+      canClose: clean || unacknowledgedBreaks.length === 0,
+      unacknowledgedBreaks,
+      acknowledgedBreaks,
+      reconciliation,
+    };
+
+    if (result.canClose) {
+      logInfo("Period close gate passed", {
+        periodId,
+        clean,
+        acknowledgedCount: acknowledgedBreaks.length,
+      });
+    } else {
+      logWarn("Period close gate blocked by unreconciled breaks", {
+        periodId,
+        unacknowledgedBreaks,
+      });
+    }
+
+    return result;
+  }
+
+  /**
+   * Records an operator acknowledgement for an unreconciled break so the
+   * period close workflow can proceed despite it (issue #1067). Idempotent:
+   * re-acknowledging the same break updates the reason/actor.
+   */
+  async acknowledgeBreak(
+    acknowledgement: BreakAcknowledgement,
+  ): Promise<BreakAcknowledgement> {
+    const { periodId, breakKey, acknowledgedBy, reason } = acknowledgement;
+
+    if (!periodId || !breakKey) {
+      throw new Error("acknowledgeBreak requires periodId and breakKey");
+    }
+    if (!acknowledgedBy) {
+      throw new Error("acknowledgeBreak requires acknowledgedBy");
+    }
+
+    const { data, error } = await this.client
+      .from("period_break_acknowledgements")
+      .upsert(
+        {
+          period_id: periodId,
+          break_key: breakKey,
+          acknowledged_by: acknowledgedBy,
+          reason: reason ?? null,
+        },
+        { onConflict: "period_id,break_key" },
+      )
+      .select("period_id, break_key, acknowledged_by, reason, acknowledged_at")
+      .single();
+
+    if (error) {
+      throw new Error(
+        `acknowledge period break: ${error.message}`,
+      );
+    }
+
+    logInfo("Acknowledged unreconciled break for period close", {
+      periodId,
+      breakKey,
+      acknowledgedBy,
+    });
+
+    return {
+      periodId: (data as any).period_id,
+      breakKey: (data as any).break_key,
+      acknowledgedBy: (data as any).acknowledged_by,
+      reason: (data as any).reason ?? undefined,
+      acknowledgedAt: (data as any).acknowledged_at ?? undefined,
+    };
   }
 
   /**

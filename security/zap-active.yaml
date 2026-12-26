@@ -1,0 +1,71 @@
+# OWASP ZAP automation plan: authenticated NIGHTLY active scan.
+# Runs only against the dedicated staging target (vars.DAST_STAGING_URL), never a
+# PR preview and never production. Keep the context block identical to
+# security/zap-baseline.yaml.
+env:
+  contexts:
+    - name: authenticated-persona
+      urls:
+        - ${DAST_TARGET_URL}
+      includePaths:
+        - ${DAST_TARGET_URL}.*
+      excludePaths:
+        # Delete-account is a Server Action posted to /profile
+        # (app/(auth)/profile/actions.ts), so the route is excluded as a whole.
+        - ${DAST_TARGET_URL}/profile.*
+        - ${DAST_TARGET_URL}/logout.*
+        # Payouts: lib/sandbox does not serve payouts yet, so no scan request may reach them.
+        - ${DAST_TARGET_URL}/api/chw/payouts.*
+        - ${DAST_TARGET_URL}/api/internal/payout-indexer.*
+      authentication:
+        method: browser
+        parameters:
+          browserId: firefox-headless
+          loginPageUrl: ${DAST_TARGET_URL}/signin
+          loginPageWait: 5
+        verification:
+          method: response
+          # Fail closed: if the persona is not signed in, the scan stops instead of
+          # quietly testing only public pages.
+          loggedInRegex: "\\QSign out\\E"
+          loggedOutRegex: "\\QSign in\\E"
+          pollFrequency: 60
+          pollUnits: requests
+          pollUrl: ${DAST_TARGET_URL}/profile
+      users:
+        - name: persona-patient
+          credentials:
+            username: ${DAST_PERSONA_EMAIL}
+            password: ${DAST_PERSONA_PASSWORD}
+      sessionManagement:
+        method: cookie
+  parameters:
+    failOnError: true
+    failOnWarning: false
+    progressToStdout: true
+jobs:
+  - type: spider
+    parameters:
+      context: authenticated-persona
+      user: persona-patient
+      maxDuration: 10
+      maxChildren: 50
+  - type: passiveScan-wait
+    parameters:
+      maxDuration: 10
+  - type: activeScan
+    parameters:
+      context: authenticated-persona
+      user: persona-patient
+      policy: Default Policy
+      maxRuleDurationInMins: 5
+      maxScanDurationInMins: 60
+  # Raw JSON stays in the runner's temp directory. Only the scrubbed copy
+  # produced by scripts/dast/zap-report.mjs is uploaded.
+  - type: report
+    parameters:
+      template: traditional-json
+      reportDir: /zap/wrk
+      reportFile: raw-report.json
+      reportTitle: DAST active (raw, not uploaded)
+      displayReport: false

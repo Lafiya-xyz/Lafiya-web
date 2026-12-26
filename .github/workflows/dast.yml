@@ -1,0 +1,141 @@
+name: DAST (authenticated OWASP ZAP)
+
+# Issue #1032. Pull requests get a passive, authenticated baseline against their
+# preview deployment and fail on any FAIL-level finding in security/zap-rules.tsv.
+# The nightly run performs an active scan against the dedicated staging target.
+# Raw ZAP output (bodies, evidence, query strings) never leaves the runner: only
+# the scrubbed JSON and SARIF produced by scripts/dast/zap-report.mjs are uploaded.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  schedule:
+    - cron: "30 2 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: dast-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  scan:
+    name: ${{ github.event_name == 'pull_request' && 'PR baseline (passive)' || 'Nightly active scan' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    # Fork PRs have no secrets, so they are skipped instead of failing.
+    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    permissions:
+      contents: read
+      security-events: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+
+      - name: Select target and plan
+        id: target
+        env:
+          EVENT: ${{ github.event_name }}
+          HEAD_REF: ${{ github.head_ref }}
+          PREVIEW_PATTERN: ${{ vars.DAST_PREVIEW_URL_PATTERN }}
+          STAGING_URL: ${{ vars.DAST_STAGING_URL }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT" = "pull_request" ]; then
+            # `{branch}` is replaced with the lowercased branch name, with / and _ turned into -.
+            slug=$(printf '%s' "$HEAD_REF" | tr '/_' '--' | tr '[:upper:]' '[:lower:]')
+            target="${PREVIEW_PATTERN//\{branch\}/$slug}"
+            mode=baseline
+            plan=security/zap-baseline.yaml
+          else
+            # The active scan only ever targets staging, never a PR preview or production.
+            target="$STAGING_URL"
+            mode=active
+            plan=security/zap-active.yaml
+          fi
+          if [ -z "$target" ]; then
+            echo "::error::DAST target URL is not configured (DAST_PREVIEW_URL_PATTERN / DAST_STAGING_URL)."
+            exit 1
+          fi
+          case "$target" in
+            https://*) ;;
+            *) echo "::error::DAST target must be an https URL."; exit 1 ;;
+          esac
+          {
+            echo "target=$target"
+            echo "mode=$mode"
+            echo "plan=$plan"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Wait for the deployment to serve
+        env:
+          TARGET: ${{ steps.target.outputs.target }}
+        run: |
+          set -uo pipefail
+          for attempt in $(seq 1 40); do
+            code=$(curl -s -o /dev/null -w '%{http_code}' --max-time 20 "$TARGET/signin" || true)
+            if [ "$code" = "200" ]; then
+              echo "Target ready after $attempt attempt(s)."
+              exit 0
+            fi
+            sleep 30
+          done
+          echo "::error::Target did not return 200 from /signin within 20 minutes."
+          exit 1
+
+      - name: Render ZAP plan with persona credentials
+        env:
+          DAST_TARGET_URL: ${{ steps.target.outputs.target }}
+          DAST_PERSONA_EMAIL: ${{ secrets.DAST_PERSONA_EMAIL }}
+          DAST_PERSONA_PASSWORD: ${{ secrets.DAST_PERSONA_PASSWORD }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/zap-plan"
+          envsubst '${DAST_TARGET_URL} ${DAST_PERSONA_EMAIL} ${DAST_PERSONA_PASSWORD}' \
+            < "${{ steps.target.outputs.plan }}" > "$RUNNER_TEMP/zap-plan/plan.yaml"
+
+      - name: Run ZAP automation plan
+        env:
+          # Pin to an image digest (sha256:...) before relying on this in a release gate.
+          ZAP_IMAGE: ghcr.io/zaproxy/zaproxy:stable
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/zap-out"
+          # The ZAP container runs as a different uid, so the report directory must be writable.
+          chmod 777 "$RUNNER_TEMP/zap-out"
+          docker run --rm \
+            -v "$RUNNER_TEMP/zap-plan:/zap/plan:ro" \
+            -v "$RUNNER_TEMP/zap-out:/zap/wrk:rw" \
+            "$ZAP_IMAGE" zap.sh -cmd -autorun /zap/plan/plan.yaml
+
+      - name: Scrub report and apply FAIL gate
+        # Fails the job on any unignored FAIL-level finding. Writes only scrubbed artifacts.
+        run: |
+          set -euo pipefail
+          node scripts/dast/zap-report.mjs \
+            --report "$RUNNER_TEMP/zap-out/raw-report.json" \
+            --rules security/zap-rules.tsv \
+            --out "$RUNNER_TEMP/dast-artifacts"
+
+      - name: Upload SARIF to code scanning
+        if: always() && hashFiles(format('{0}/dast-artifacts/zap-results.sarif', runner.temp)) != ''
+        uses: github/codeql-action/upload-sarif@793b778da9c9275a0f276522b27cb5fc14bba279 # v4
+        with:
+          sarif_file: ${{ runner.temp }}/dast-artifacts/zap-results.sarif
+          category: dast-${{ steps.target.outputs.mode }}
+
+      - name: Upload scrubbed artifacts
+        if: always() && hashFiles(format('{0}/dast-artifacts/zap-scrubbed.json', runner.temp)) != ''
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: dast-${{ steps.target.outputs.mode }}-scrubbed
+          path: ${{ runner.temp }}/dast-artifacts/
+          retention-days: 14
+
+      - name: Remove raw ZAP output and rendered plan
+        # The raw report and the plan with persona credentials must not outlive the job.
+        if: always()
+        run: rm -rf "$RUNNER_TEMP/zap-out" "$RUNNER_TEMP/zap-plan"

@@ -24,7 +24,8 @@ export type FlagKey =
   | 'payouts'
   | 'uploads'
   | 'capability_sharing'
-  | 'legacy_card_sunset';
+  | 'legacy_card_sunset'
+  | 'glance_study';
 
 export interface FlagState {
   key: FlagKey;
@@ -54,6 +55,7 @@ export const FLAG_REGISTRY: Record<FlagKey, FlagMetadata> = {
   uploads: { owner: 'records', kind: 'kill_switch', expiresAt: null },
   capability_sharing: { owner: 'emergency-access', kind: 'kill_switch', expiresAt: null },
   legacy_card_sunset: { owner: 'emergency-access', kind: 'release', expiresAt: '2027-06-30' },
+  glance_study: { owner: 'accessibility', kind: 'experiment', expiresAt: '2027-03-31' },
 };
 
 /** True when a non-kill-switch flag is past its expiry date. */
@@ -74,6 +76,8 @@ export const FLAG_DEFAULTS: Record<FlagKey, boolean> = {
   // on = hard 410. Defaults off so a flag-store outage never breaks a
   // printed card that is still inside its compatibility window.
   legacy_card_sunset: false,
+  // Issue #1101: off = the card renders without study instrumentation.
+  glance_study: false,
 };
 
 const CACHE_TTL_MS = 30_000;
