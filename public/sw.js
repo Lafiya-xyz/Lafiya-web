@@ -77,6 +77,48 @@ const WORKER_PATH = "/sw.js";
 // remove them without touching unrelated origin storage.
 const CACHE_PREFIX = "lafiya-";
 
+// Build manifest that lists the shell assets for the current build. Fetched
+// with `cache: "no-store"` during install so a stale manifest can never be
+// used to populate a new shell cache.
+const MANIFEST_URL = "/api/sw-manifest";
+
+// Value sent to `navigationPreload.enable()`. The browser echoes it back on
+// the preload response so the worker can tell a preloaded navigation apart
+// from an ordinary fetch.
+const NAVIGATION_PRELOAD_HEADER = "lafiya-card-navigation";
+
+// Durable caches hold user data (saved emergency cards, offline packs,
+// facility shards, the kill-switch marker). Activation must never delete
+// them; only obsolete shell caches are pruned.
+const DURABLE_CACHE_PREFIXES = [
+  CARD_CACHE,
+  PACK_CACHE_PREFIX,
+  FACILITY_CACHE,
+  KILL_SWITCH_CACHE,
+];
+
+function isDurableCache(name) {
+  return DURABLE_CACHE_PREFIXES.some(
+    (prefix) => name === prefix || name.startsWith(prefix),
+  );
+}
+
+// Serialises read-modify-write sequences against a single cache so two
+// concurrent writers cannot both pass the budget check and overshoot it.
+const cacheLocks = new Map();
+function withCacheLock(cacheName, task) {
+  const previous = cacheLocks.get(cacheName) || Promise.resolve();
+  const run = previous.then(task, task);
+  cacheLocks.set(
+    cacheName,
+    run.then(
+      () => {},
+      () => {},
+    ),
+  );
+  return run;
+}
+
 // Kill-switch flag. When set, the worker stops handling fetch/cache events and
 // only responds to version probes and further kill-switch commands. Persisted
 // in a dedicated cache entry so it survives worker restarts.
@@ -97,6 +139,22 @@ const BUILD_VERSION =
 const MSG_VERSION_PROBE = "SW_VERSION_PROBE";
 const MSG_VERSION_REPORT = "SW_VERSION_REPORT";
 const MSG_KILL_SWITCH = "SW_KILL_SWITCH";
+
+// Offline responder triage notes (issue #1069). Notes are encrypted on the
+// device and queued in IndexedDB; Background Sync flushes them to the server
+// once connectivity returns. Each note carries the card capability, a proof of
+// scan time, and a stable idempotency key so it is delivered exactly once.
+const TRIAGE_SYNC_TAG = "lafiya-triage-notes";
+const TRIAGE_SYNC_ENDPOINT = "/api/triage-notes";
+const TRIAGE_DB_NAME = "lafiya-triage-notes";
+const TRIAGE_DB_VERSION = 1;
+const TRIAGE_STORE = "notes";
+const TRIAGE_MAX_ATTEMPTS = 5;
+const TRIAGE_BATCH_SIZE = 20;
+// A note that keeps failing with a permanent (4xx) status is dropped after
+// this many attempts so it cannot wedge the queue forever.
+const TRIAGE_MAX_PERMANENT_FAILURES = 3;
+=======
 
 function workerVersionInfo() {
   return {
@@ -183,9 +241,12 @@ self.addEventListener("install", (event) => {
         throw new Error(`Failed to load ${MANIFEST_URL}: ${response.status}`);
       }
       const manifest = await response.json();
-      const cacheName = `${CACHE_PREFIX}-${manifest.version}`;
+      const version = manifest.version || BUILD_VERSION;
+      const assets = Array.isArray(manifest.assets) ? manifest.assets : [];
+      const cacheName = `${CACHE_PREFIX}shell-${version}`;
       const cache = await caches.open(cacheName);
-      await cache.addAll(manifest.assets);
+      await cache.addAll(assets);
+      currentVersion = version;
       await self.skipWaiting();
     })(),
   );
@@ -239,6 +300,159 @@ self.addEventListener("message", (event) => {
     event.waitUntil(engageKillSwitch());
     return;
   }
+});
+
+function openTriageDb() {
+  return new Promise((resolve, reject) => {
+    const request = indexedDB.open(TRIAGE_DB_NAME, TRIAGE_DB_VERSION);
+    request.onupgradeneeded = () => {
+      const db = request.result;
+      if (!db.objectStoreNames.contains(TRIAGE_STORE)) {
+        const store = db.createObjectStore(TRIAGE_STORE, { keyPath: "id" });
+        store.createIndex("status", "status", { unique: false });
+      }
+    };
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+function triageTx(db, mode, fn) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(TRIAGE_STORE, mode);
+    const store = tx.objectStore(TRIAGE_STORE);
+    let result;
+    try {
+      result = fn(store);
+    } catch (error) {
+      reject(error);
+      return;
+    }
+    tx.oncomplete = () => resolve(result);
+    tx.onerror = () => reject(tx.error);
+    tx.onabort = () => reject(tx.error);
+  });
+}
+
+function triageRequest(request) {
+  return new Promise((resolve, reject) => {
+    request.onsuccess = () => resolve(request.result);
+    request.onerror = () => reject(request.error);
+  });
+}
+
+// Read the oldest queued notes that are still eligible for delivery.
+async function readPendingTriageNotes(db) {
+  const all = await triageTx(db, "readonly", (store) =>
+    triageRequest(store.getAll()),
+  );
+  return (all || [])
+    .filter((note) => note && note.status === "pending")
+    .filter((note) => (note.attempts || 0) < TRIAGE_MAX_ATTEMPTS)
+    .sort((a, b) => (a.createdAt || 0) - (b.createdAt || 0))
+    .slice(0, TRIAGE_BATCH_SIZE);
+}
+
+async function markTriageNote(db, id, patch) {
+  await triageTx(db, "readwrite", (store) => {
+    const get = store.get(id);
+    get.onsuccess = () => {
+      const existing = get.result;
+      if (!existing) return;
+      store.put({ ...existing, ...patch });
+    };
+  });
+}
+
+async function deleteTriageNote(db, id) {
+  await triageTx(db, "readwrite", (store) => store.delete(id));
+}
+
+// Deliver one encrypted note. The body is opaque ciphertext; the capability
+// and scan-time proof travel in headers so they never land in logs that
+// capture request bodies. The idempotency key is derived from the note id so
+// retries after a lost response cannot create duplicates server-side.
+async function deliverTriageNote(db, note) {
+  const headers = {
+    "Content-Type": "application/json",
+    "X-Lafiya-Card-Capability": note.capability,
+    "X-Lafiya-Scan-Proof": note.scanProof,
+    "Idempotency-Key": note.id,
+  };
+  let response;
+  try {
+    response = await fetch(TRIAGE_SYNC_ENDPOINT, {
+      method: "POST",
+      headers,
+      body: JSON.stringify({
+        id: note.id,
+        ciphertext: note.ciphertext,
+        iv: note.iv,
+        algorithm: note.algorithm,
+        createdAt: note.createdAt,
+      }),
+      credentials: "same-origin",
+    });
+  } catch {
+    // Network still unavailable: leave the note queued for the next sync.
+    await markTriageNote(db, note.id, {
+      attempts: (note.attempts || 0) + 1,
+      lastAttemptAt: Date.now(),
+    });
+    return false;
+  }
+
+  if (response.ok || response.status === 409) {
+    // 409 means the server already has this idempotency key: delivered once.
+    await deleteTriageNote(db, note.id);
+    return true;
+  }
+
+  const permanent = response.status >= 400 && response.status < 500;
+  const failures = (note.permanentFailures || 0) + (permanent ? 1 : 0);
+  if (permanent && failures >= TRIAGE_MAX_PERMANENT_FAILURES) {
+    await deleteTriageNote(db, note.id);
+    return false;
+  }
+  await markTriageNote(db, note.id, {
+    attempts: (note.attempts || 0) + 1,
+    permanentFailures: failures,
+    lastAttemptAt: Date.now(),
+  });
+  return false;
+}
+
+// Flush the queue. Returns true when nothing remains pending so the browser
+// can consider the sync complete.
+async function flushTriageNotes() {
+  let db;
+  try {
+    db = await openTriageDb();
+  } catch {
+    return false;
+  }
+  try {
+    const pending = await readPendingTriageNotes(db);
+    let allDelivered = true;
+    for (const note of pending) {
+      const delivered = await deliverTriageNote(db, note);
+      if (!delivered) allDelivered = false;
+    }
+    const remaining = await readPendingTriageNotes(db);
+    return allDelivered && remaining.length === 0;
+  } finally {
+    db.close();
+  }
+}
+
+self.addEventListener("sync", (event) => {
+  if (killSwitchActive) return;
+  if (event.tag !== TRIAGE_SYNC_TAG) return;
+  event.waitUntil(
+    flushTriageNotes().then((done) => {
+      if (!done) throw new Error("Triage notes still pending");
+    }),
+  );
 });
 
 async function storeEnvelope(cacheKey, envelope, secret) {

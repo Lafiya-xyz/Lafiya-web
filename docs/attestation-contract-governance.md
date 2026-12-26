@@ -384,3 +384,40 @@ only the contract ID, event ID, and WASM hash — never patient data.
    next monitor run re-evaluates the stored hash and restores `trusted`.
 4. If the hash does not match an approved build, treat it as a
    compromised admin key and follow §7.
+
+## 13. Upgrade rehearsal (dry-run) report — required artifact (issue #1059)
+
+Before any attestation contract WASM upgrade is proposed or approved, a
+**signed upgrade rehearsal report** must exist and be linked from the
+upgrade governance checklist. The rehearsal proves, against a snapshot of
+real production state, that the candidate WASM can still read existing
+storage entries and that existing attestations still verify afterwards.
+
+**What the rehearsal does.**
+
+1. Exports the contract instance and data entries from the target network
+   via RPC `getLedgerEntries` (paginating over the known keys tracked by
+   the indexer) into a snapshot file.
+2. Restores that snapshot into a local quickstart network or the Soroban
+   test environment, deploys the candidate WASM with
+   `update_current_contract_wasm`, and runs read and verify calls against
+   every sampled key.
+3. Diffs the contract specs (old vs. new) and flags any removed or
+   changed types.
+4. Emits a signed rehearsal report artifact.
+
+**Triggering the rehearsal.** Run the rehearsal workflow via
+`workflow_dispatch` with the candidate WASM hash as the input. The
+workflow resolves the WASM, runs the snapshot/restore/upgrade/verify
+steps above, and uploads the signed report as a build artifact.
+
+**Failure semantics.** A deliberately incompatible WASM (removed or
+retyped storage keys, changed spec types, or attestations that no longer
+verify) **must fail the rehearsal**. A failed rehearsal blocks the
+upgrade: do not add the WASM hash to `ATTESTATION_APPROVED_WASM_HASHES`
+(§12) and do not proceed with the governance process in §2/§7.
+
+**Checklist requirement.** The signed rehearsal report is a mandatory
+prerequisite for any attestation contract WASM upgrade. The upgrade
+proposal must link the report artifact; an upgrade without a passing,
+linked rehearsal report is not eligible for approval.

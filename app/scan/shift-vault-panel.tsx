@@ -13,12 +13,37 @@ import {
   listVault,
   openVaultEntry,
   openVaultStore,
+  queueTriageNote,
+  saveTriageNote,
   startShift,
   wipeIfExpired,
 } from "@/public/shift-vault.js";
 
 type Shift = { startedAt: number; endsAt: number; credentialId: string | null };
 type VaultItem = { id: string; scannedAt: number };
+
+/** Coded intervention list (clinically reviewed, issue #1069). */
+const INTERVENTIONS = [
+  "adrenaline",
+  "oxygen",
+  "cpr",
+  "iv_access",
+  "wound_care",
+  "splint",
+  "analgesia",
+  "other",
+] as const;
+
+const RESPONDER_ROLES = [
+  "first_responder",
+  "emt",
+  "nurse",
+  "physician",
+  "other",
+] as const;
+
+const NOTE_TEXT_MAX = 500;
+=======
 
 const toBase64Url = (buf: ArrayBuffer) =>
   btoa(String.fromCharCode(...new Uint8Array(buf)))
@@ -104,6 +129,13 @@ export function ShiftVaultPanel() {
   const [hours, setHours] = useState(12);
   const [openHtml, setOpenHtml] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [noteCardId, setNoteCardId] = useState<string | null>(null);
+  const [noteTime, setNoteTime] = useState("");
+  const [noteInterventions, setNoteInterventions] = useState<string[]>([]);
+  const [noteText, setNoteText] = useState("");
+  const [noteRole, setNoteRole] = useState<string>(RESPONDER_ROLES[0]);
+  const [noteStatus, setNoteStatus] = useState<string | null>(null);
+  const [savingNote, setSavingNote] = useState(false);
 
   const refresh = useCallback(async () => {
     if (!store) return;
@@ -156,6 +188,59 @@ export function ShiftVaultPanel() {
     setOpenHtml(renderOfflineEnvelope(entry.envelope));
   };
 
+  const openNoteForm = (id: string) => {
+    setError(null);
+    setNoteStatus(null);
+    setNoteCardId(id);
+    setNoteTime(new Date().toTimeString().slice(0, 5));
+    setNoteInterventions([]);
+    setNoteText("");
+    setNoteRole(RESPONDER_ROLES[0]);
+  };
+
+  const toggleIntervention = (value: string) => {
+    setNoteInterventions((prev) =>
+      prev.includes(value)
+        ? prev.filter((v) => v !== value)
+        : [...prev, value],
+    );
+  };
+
+  const onSaveNote = async () => {
+    if (!noteCardId) return;
+    setError(null);
+    setNoteStatus(null);
+    setSavingNote(true);
+    try {
+      const note = {
+        cardId: noteCardId,
+        time: noteTime || new Date().toTimeString().slice(0, 5),
+        interventions: noteInterventions,
+        text: noteText.slice(0, NOTE_TEXT_MAX),
+        role: noteRole,
+        createdAt: Date.now(),
+      };
+      const saved = await saveTriageNote(store, note);
+      if (!saved) {
+        setError("Could not save the triage note on this device.");
+        return;
+      }
+      await queueTriageNote(store, saved);
+      setNoteStatus(
+        navigator.onLine
+          ? "Note saved and queued for sync."
+          : "Note saved offline. It will sync when you reconnect.",
+      );
+      setNoteCardId(null);
+      setNoteText("");
+      setNoteInterventions([]);
+    } catch {
+      setError("Could not save the triage note on this device.");
+    } finally {
+      setSavingNote(false);
+    }
+  };
+
   return (
     <section
       aria-labelledby="shift-vault-heading"
@@ -173,7 +258,7 @@ export function ShiftVaultPanel() {
           </p>
           <ul className="space-y-1">
             {items.map((item) => (
-              <li key={item.id}>
+              <li key={item.id} className="flex items-center gap-3">
                 <button
                   type="button"
                   className="underline"
@@ -181,9 +266,91 @@ export function ShiftVaultPanel() {
                 >
                   Card scanned {new Date(item.scannedAt).toLocaleTimeString()}
                 </button>
+                <button
+                  type="button"
+                  className="rounded border px-2 py-0.5 text-xs"
+                  onClick={() => openNoteForm(item.id)}
+                >
+                  Add triage note
+                </button>
               </li>
             ))}
           </ul>
+          {noteCardId && (
+            <form
+              className="space-y-2 rounded border border-zinc-700 p-3"
+              onSubmit={(e) => {
+                e.preventDefault();
+                void onSaveNote();
+              }}
+            >
+              <p className="font-medium">Triage note (stored encrypted)</p>
+              <div className="flex items-center gap-2">
+                <label htmlFor="note-time">Time</label>
+                <input
+                  id="note-time"
+                  type="time"
+                  value={noteTime}
+                  onChange={(e) => setNoteTime(e.target.value)}
+                  className="rounded bg-zinc-800 px-2 py-1"
+                />
+                <label htmlFor="note-role">Role</label>
+                <select
+                  id="note-role"
+                  value={noteRole}
+                  onChange={(e) => setNoteRole(e.target.value)}
+                  className="rounded bg-zinc-800 px-2 py-1"
+                >
+                  {RESPONDER_ROLES.map((role) => (
+                    <option key={role} value={role}>
+                      {role.replace(/_/g, " ")}
+                    </option>
+                  ))}
+                </select>
+              </div>
+              <fieldset className="flex flex-wrap gap-2">
+                <legend className="sr-only">Interventions</legend>
+                {INTERVENTIONS.map((value) => (
+                  <label key={value} className="flex items-center gap-1">
+                    <input
+                      type="checkbox"
+                      checked={noteInterventions.includes(value)}
+                      onChange={() => toggleIntervention(value)}
+                    />
+                    <span>{value.replace(/_/g, " ")}</span>
+                  </label>
+                ))}
+              </fieldset>
+              <label htmlFor="note-text" className="block">
+                Notes
+              </label>
+              <textarea
+                id="note-text"
+                value={noteText}
+                maxLength={NOTE_TEXT_MAX}
+                rows={3}
+                onChange={(e) => setNoteText(e.target.value)}
+                className="w-full rounded bg-zinc-800 px-2 py-1"
+              />
+              <div className="flex items-center gap-2">
+                <button
+                  type="submit"
+                  disabled={savingNote}
+                  className="rounded border px-3 py-1"
+                >
+                  {savingNote ? "Saving…" : "Save note"}
+                </button>
+                <button
+                  type="button"
+                  className="rounded border px-3 py-1"
+                  onClick={() => setNoteCardId(null)}
+                >
+                  Cancel
+                </button>
+              </div>
+            </form>
+          )}
+          {noteStatus && <p role="status">{noteStatus}</p>}
           <button
             type="button"
             className="rounded border px-3 py-1"
