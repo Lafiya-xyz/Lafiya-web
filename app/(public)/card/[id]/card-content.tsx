@@ -474,7 +474,7 @@ export function EmergencyCardContent({
         <FacilityDirectory />
 
         <OfflineEnvelopeSource
-          cardId={card.id}
+          card={card}
           authorizationKind={authorizationKind}
         />
       </main>

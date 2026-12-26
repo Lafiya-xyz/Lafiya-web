@@ -500,6 +500,17 @@ function extractSourceHtml(html) {
   }
 }
 
+// Issue #1043: projection keys of the special-category fields (mirrors
+// SPECIAL_CATEGORY_FIELDS in lib/emergency/special-category.ts). They are
+// dropped at cache admission so no special-category value is ever stored.
+const SPECIAL_CATEGORY_PROJECTION_KEYS = ["medications", "chronicConditions"];
+
+function withoutSpecialCategory(projection) {
+  const out = { ...projection };
+  for (const key of SPECIAL_CATEGORY_PROJECTION_KEYS) out[key] = null;
+  return out;
+}
+
 function validProjection(projection) {
   const validString = (value, max = 200) =>
     value === null || (typeof value === "string" && value.length <= max);
@@ -564,7 +575,7 @@ export async function createOfflineEnvelope(html, cachedAt) {
       state: source.trust.state,
       updatedAt: source.trust.updatedAt ?? null,
     },
-    projection: source.projection,
+    projection: withoutSpecialCategory(source.projection),
     cachedAt,
   };
   const integrity = await sha256(canonicalEnvelopePayload(payload));
@@ -619,8 +630,13 @@ function escapeHtml(value) {
     .replace(/'/g, "&#039;");
 }
 
-function displayList(value) {
-  if (value === null) return "Withheld by patient";
+// A null list means the value was not stored for offline use (or withheld).
+// Never render that as "None recorded": a responder must check online.
+const OFFLINE_SPECIAL_NOT_STORED =
+  "Not stored offline. Check online for current details.";
+
+function displayList(value, nullText = "Withheld by patient") {
+  if (value === null) return nullText;
   return value.length ? value.map(escapeHtml).join(", ") : "None recorded";
 }
 
@@ -645,7 +661,7 @@ export function renderOfflineEnvelope(envelope, reason = null) {
               `<li><strong>${escapeHtml(contact.name ?? "Emergency contact")}</strong> — ${escapeHtml(contact.relationship ?? "")}: ${escapeHtml(contact.phone ?? "Unavailable")}</li>`,
           )
           .join("") || "None recorded";
-  return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lafiya — cached emergency card</title><body style="font:16px/1.5 system-ui;margin:0;background:#fff;color:#18181b"><aside role="alert" style="padding:1rem;background:#fef3c7;color:#78350f;border-bottom:1px solid #d97706"><strong>Cached emergency information.</strong> Cached on ${escapeHtml(displayTime(envelope.cachedAt))}. Current authorization and revocation cannot be checked offline. Record updated: ${escapeHtml(displayTime(envelope.recordUpdatedAt))}. Verification evidence last observed: ${escapeHtml(displayTime(envelope.trust.updatedAt))}.</aside><main style="max-width:42rem;margin:auto;padding:1.5rem"><h1>${escapeHtml(p.name ?? "Name withheld")}</h1>${p.age === null ? "" : `<p>${escapeHtml(p.age)} years old</p>`}<h2>Critical emergency information</h2><dl><dt>Blood group</dt><dd>${escapeHtml(p.bloodGroup ?? "Withheld")}</dd><dt>Genotype</dt><dd>${escapeHtml(p.genotype ?? "Withheld")}</dd></dl><h2>Allergies</h2><p>${displayList(p.allergies)}</p><h2>Current medications</h2><p>${displayList(p.medications)}</p><h2>Chronic conditions / implants</h2><p>${displayList(p.chronicConditions)}</p><h2>Emergency contacts</h2><ul>${contacts}</ul>${p.language ? `<h2>Language spoken</h2><p>${escapeHtml(p.language)}</p>` : ""}<p style="font-size:.875rem;color:#52525b">Not a medical device. Not a substitute for professional medical judgment.</p></main></body></html>`;
+  return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lafiya — cached emergency card</title><body style="font:16px/1.5 system-ui;margin:0;background:#fff;color:#18181b"><aside role="alert" style="padding:1rem;background:#fef3c7;color:#78350f;border-bottom:1px solid #d97706"><strong>Cached emergency information.</strong> Cached on ${escapeHtml(displayTime(envelope.cachedAt))}. Current authorization and revocation cannot be checked offline. Record updated: ${escapeHtml(displayTime(envelope.recordUpdatedAt))}. Verification evidence last observed: ${escapeHtml(displayTime(envelope.trust.updatedAt))}.</aside><main style="max-width:42rem;margin:auto;padding:1.5rem"><h1>${escapeHtml(p.name ?? "Name withheld")}</h1>${p.age === null ? "" : `<p>${escapeHtml(p.age)} years old</p>`}<h2>Critical emergency information</h2><dl><dt>Blood group</dt><dd>${escapeHtml(p.bloodGroup ?? "Withheld")}</dd><dt>Genotype</dt><dd>${escapeHtml(p.genotype ?? "Withheld")}</dd></dl><h2>Allergies</h2><p>${displayList(p.allergies)}</p><h2>Current medications</h2><p>${displayList(p.medications, OFFLINE_SPECIAL_NOT_STORED)}</p><h2>Chronic conditions / implants</h2><p>${displayList(p.chronicConditions, OFFLINE_SPECIAL_NOT_STORED)}</p><h2>Emergency contacts</h2><ul>${contacts}</ul>${p.language ? `<h2>Language spoken</h2><p>${escapeHtml(p.language)}</p>` : ""}<p style="font-size:.875rem;color:#52525b">Not a medical device. Not a substitute for professional medical judgment.</p></main></body></html>`;
 }
 
 // ---------------------------------------------------------------------------

@@ -1,5 +1,7 @@
 import type { EmergencyCardRow } from "@/lib/supabase/types";
 
+import { isSpecialCategoryField } from "./special-category";
+
 type OfflineEnvelopeSourceProps = {
   card: EmergencyCardRow;
   authorizationKind: "legacy" | "capability";
@@ -46,6 +48,14 @@ export async function resolveEmergencyCardSource<T>(
 }
 
 /**
+ * Issue #1043: special-category values are withheld from the offline source
+ * (null) so the service worker never caches them. Online views are unchanged.
+ */
+function offlineValue<T>(field: string, value: T): T | null {
+  return isSpecialCategoryField(field) ? null : value;
+}
+
+/**
  * An inert, structured source document for the service worker. The worker
  * extracts this exact JSON into its own versioned Cache Storage envelope; it
  * never retains this page's rendered HTML. `</` is escaped to keep patient
@@ -68,8 +78,11 @@ export function OfflineEnvelopeSource({
       bloodGroup: card.blood_group,
       genotype: card.genotype,
       allergies: card.allergies,
-      medications: card.medications,
-      chronicConditions: card.chronic_conditions,
+      medications: offlineValue("medications", card.medications),
+      chronicConditions: offlineValue(
+        "chronic_conditions",
+        card.chronic_conditions,
+      ),
       emergencyContacts: card.emergency_contacts,
       language: card.language,
     },
