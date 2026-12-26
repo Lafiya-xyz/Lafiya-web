@@ -6,6 +6,7 @@ import {
   type RemittanceSchedule,
   remittanceScheduleCsv,
 } from "./withholding";
+import { expectedArrivalDate } from "./calendar";
 
 /**
  * Signed remittance artefacts (issue #910).
@@ -91,6 +92,7 @@ export function renderSignedRemittance(
 ): SignedRemittance {
   const csv = remittanceScheduleCsv(schedule);
   const signature = signRemittanceCsv(csv, secret);
+  const expectedBy = expectedArrivalDate(schedule.period);
   const lines = [
     "Lafiya CHW payout withholding remittance",
     `Period: ${schedule.period}`,
@@ -99,6 +101,7 @@ export function renderSignedRemittance(
     `Gross (USDC): ${usdc(schedule.grossMicro)}`,
     `Withheld (USDC): ${usdc(schedule.withheldMicro)}`,
     `Net paid (USDC): ${usdc(schedule.netMicro)}`,
+    `Expected in your account by: ${expectedBy}`,
     "",
     "Signature (HMAC-SHA256 over the accompanying CSV):",
     signature,

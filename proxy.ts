@@ -8,22 +8,31 @@ import {
 import { clientEnv } from "@/lib/env";
 import { logEvent, type RouteClass } from "@/lib/logging/logger";
 import {
+  checkSessionLifetime,
+  endSessionByPolicy,
+} from "@/lib/sessions/lifetime";
+import {
   createSessionTouchThrottle,
   sessionIdFromAccessToken,
 } from "@/lib/sessions/throttle";
 import { coarseUserAgent } from "@/lib/sessions/user-agent";
 import type { Database } from "@/lib/supabase/types";
-import {
-  BUILD_ID,
-  BUILD_ID_HEADER,
-  DEPLOYMENT_ID_HEADER,
-  detectVersionSkew,
-  VERSION_SKEW_ERROR,
-  type VersionSkewBody,
-} from "@/lib/version-skew/skew";
+import { setReturnTargetCookie } from "@/lib/url/return-target";
 
 const PROTECTED_PREFIXES = ["/profile"];
 const AUTH_ONLY_PATHS = ["/signin", "/signup"];
+const CSP_REPORT_PATH = "/api/csp-report";
+const CSP_REPORT_ENDPOINT_NAME = "csp-endpoint";
+const ANALYTICS_PATH = "/api/analytics";
+const sessionTouchThrottle = createSessionTouchThrottle();
+
+// Issue #1147: shared with app/api/csp-report and app/api/e so the CSP
+// reporting endpoint and the analytics beacon stay in sync with the proxy.
+const CSP_REPORT_PATH = "/api/csp-report";
+const CSP_REPORT_ENDPOINT_NAME = "csp-endpoint";
+const ANALYTICS_PATH = "/api/e";
+
+const sessionTouchThrottle = createSessionTouchThrottle();
 
 // Roles are stored in app_metadata, which can only be written by the service
 // role. Never trust user_metadata here — it is user-writable.
@@ -38,14 +47,19 @@ function getAdminRoles(user: { app_metadata?: Record<string, unknown> } | null) 
 }
 
 export async function proxy(request: NextRequest) {
-  const response = await runProxy(request);
-  // Issue #1020: every response, HTML included, carries the build that served
-  // it, so a client can tell which deployment it is talking to.
-  if (BUILD_ID) response.headers.set(BUILD_ID_HEADER, BUILD_ID);
-  return response;
-}
+  // Issue #1027: in production, only serve requests addressed to an origin we
+  // were configured to generate links for. A foreign Host is a misdirected
+  // request, so refuse it before any session work or link generation.
+  if (process.env.NODE_ENV === "production") {
+    const host = request.headers.get("host")?.trim().toLowerCase();
+    const allowedHosts = resolvePublicOrigins(process.env).map(
+      (origin) => new URL(origin).host.toLowerCase(),
+    );
+    if (!host || !allowedHosts.includes(host)) {
+      return new NextResponse(null, { status: 421 });
+    }
+  }
 
-async function runProxy(request: NextRequest) {
   // Issue #520: this is a high-frequency, unauthenticated, browser-fired
   // endpoint -- it must never wait on (or be redirected by) the session
   // check below, so it is excluded from the whole auth pipeline, not just
@@ -118,17 +132,39 @@ async function runProxy(request: NextRequest) {
     data: { user },
   } = await supabase.auth.getUser();
 
+  const { pathname } = request.nextUrl;
+  const isPublicCard = pathname === "/card" || pathname.startsWith("/card/");
+  const isAnalytics = pathname === ANALYTICS_PATH;
+
+  let sessionEnded = false;
   if (user) {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+    const sessionId = sessionIdFromAccessToken(session?.access_token);
+
+    // Issue #1041: idle and absolute lifetimes per role. Checked before the
+    // touch so an expired session is never refreshed. The public card page is
+    // served without a redirect, but the session is still ended.
+    if (sessionId) {
+      const lifetime = await checkSessionLifetime(supabase, {
+        isAdmin: getAdminRoles(user).length > 0,
+        now: Date.now(),
+      });
+      if (lifetime.status === "expired") {
+        sessionEnded = true;
+        await endSessionByPolicy(supabase, lifetime);
+        await supabase.auth.signOut({ scope: "local" });
+        if (!isPublicCard) return sessionExpiredRedirect(request, response);
+      }
+    }
+
     // Last-seen for the sessions panel (#523). getUser() above has already
     // verified the token with the Auth server. The session id read here is
     // only a throttle key: touch_my_session() takes the real one from the
     // JWT Postgres verifies, and rewrites last_seen_at at most once per
     // five minutes.
-    const {
-      data: { session },
-    } = await supabase.auth.getSession();
-    const sessionId = sessionIdFromAccessToken(session?.access_token);
-    if (sessionId && sessionTouchThrottle.shouldTouch(sessionId)) {
+    if (sessionId && !sessionEnded && sessionTouchThrottle.shouldTouch(sessionId)) {
       const { browser, os } = coarseUserAgent(
         request.headers.get("user-agent"),
       );
@@ -142,10 +178,6 @@ async function runProxy(request: NextRequest) {
       if (event) event.waitUntil(touch);
     }
   }
-
-  const { pathname } = request.nextUrl;
-  const isPublicCard = pathname === "/card" || pathname.startsWith("/card/");
-  const isAnalytics = pathname === ANALYTICS_PATH;
 
   if (isAnalytics) {
     // The analytics beacon is cookieless and must not be cached, indexed, or
@@ -188,8 +220,9 @@ async function runProxy(request: NextRequest) {
 
   if (!user && isProtected) {
     const signInUrl = new URL("/signin", request.url);
-    signInUrl.searchParams.set("next", pathname);
-    return NextResponse.redirect(signInUrl);
+    const redirect = NextResponse.redirect(signInUrl);
+    setReturnTargetCookie(redirect, pathname);
+    return redirect;
   }
 
   if (user && isAuthOnly) {
@@ -203,8 +236,9 @@ async function runProxy(request: NextRequest) {
 
     if (!user) {
       const signInUrl = new URL("/signin", request.url);
-      signInUrl.searchParams.set("next", pathname);
-      return NextResponse.redirect(signInUrl);
+      const redirect = NextResponse.redirect(signInUrl);
+      setReturnTargetCookie(redirect, pathname);
+      return redirect;
     }
 
     // Roles come from app_metadata (service-role-set only). Non-admins are
@@ -218,10 +252,18 @@ async function runProxy(request: NextRequest) {
     const { data: aal } = await supabase.auth.mfa.getAuthenticatorAssuranceLevel();
     if (aal?.currentLevel !== "aal2") {
       const mfaUrl = new URL("/signin", request.url);
-      mfaUrl.searchParams.set("next", pathname);
       mfaUrl.searchParams.set("mfa", "required");
-      return NextResponse.redirect(mfaUrl);
+      const redirect = NextResponse.redirect(mfaUrl);
+      setReturnTargetCookie(redirect, pathname);
+      return redirect;
     }
+  }
+
+  if (isProtected) {
+    // Issue #1047: authenticated profile documents and RSC payloads must never
+    // be stored in the HTTP cache or restored from the back/forward cache, so
+    // Back after sign-out cannot re-display PHI from a shared device.
+    response.headers.set("Cache-Control", "private, no-store, max-age=0");
   }
 
   return response;

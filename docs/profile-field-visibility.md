@@ -56,6 +56,14 @@ gating, and against `DEFAULT_DISCLOSURE_POLICY` in
 | `offline_cache_allowed` | Always public metadata | n/a | Consumed by the service worker offline envelope, not directly rendered |
 | `disclosure_states` (derived map) | Always public metadata | n/a | Lets the offline envelope know what was withheld without a re-fetch |
 
+Special-category overlay (issue #1043): `medications` and
+`chronic_conditions` (`lib/emergency/special-category.ts`) keep the public-card
+toggle above, but are withheld by default from the offline envelope
+(`OfflineEnvelopeSource`, `createOfflineEnvelope`) and from the printed/PDF card
+(`/api/card/pdf`, which prints them only when the request carries an explicit
+`specialCategory` opt-in). Withheld PDF lists print "Not included on this copy",
+never "None recorded". Wallet passes contain no patient fields at all.
+
 Note on "private-by-default": as of this writing, every toggleable field in
 `disclosure_policy.fields` defaults to `true` (public-by-default,
 opt-out) — there is currently no field a patient must actively opt into.

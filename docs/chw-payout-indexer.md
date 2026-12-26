@@ -30,7 +30,7 @@ much a CHW gets paid" needs to change the amount sent from
 
 This indexer records settlement only. Whether transfers are sent by an
 operator script or by an external disbursement service is out of scope here;
-see [ADR-006](adr-006-stellar-disbursement-platform.md) for the decision to
+see [ADR-0009](adr/0009-stellar-disbursement-platform.md) for the decision to
 keep this ledger as the system of record.
 
 ## Event-source decision

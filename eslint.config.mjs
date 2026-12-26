@@ -3,6 +3,7 @@ import nextVitals from "eslint-config-next/core-web-vitals";
 import nextTs from "eslint-config-next/typescript";
 import noWildcardPhiSelect from "./eslint-rules/no-wildcard-phi-select.js";
 import noHardcodedJurisdiction from "./eslint-rules/no-hardcoded-jurisdiction.js";
+import mutationActionsOnly from "./eslint-rules/mutation-actions-only.js";
 
 const eslintConfig = defineConfig([
   ...nextVitals,
@@ -64,6 +65,7 @@ const eslintConfig = defineConfig([
       local: {
         rules: {
           "no-wildcard-phi-select": noWildcardPhiSelect,
+          "mutation-actions-only": mutationActionsOnly,
         },
       },
     },
@@ -74,6 +76,8 @@ const eslintConfig = defineConfig([
           phiTables: ["profiles", "record_revisions", "profile_secrets"],
         },
       ],
+      // Issue #1022: app/**/actions.ts exports only defineMutation results.
+      "local/mutation-actions-only": "error",
     },
   },
   {

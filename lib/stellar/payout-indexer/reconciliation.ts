@@ -171,6 +171,33 @@ export interface LedgerReconciliationResult {
 }
 
 /**
+ * Result of the period close gate (issue #1067): a period may only be closed
+ * when reconciliation is clean, or when every unreconciled break has been
+ * explicitly acknowledged by an operator.
+ */
+export interface PeriodCloseGateResult {
+  /** True when reconciliation is clean and no acknowledgement is required. */
+  clean: boolean;
+  /** True when the period may be closed (clean, or all breaks acknowledged). */
+  canClose: boolean;
+  /** Unreconciled breaks that still block the close. */
+  unacknowledgedBreaks: string[];
+  /** Breaks that were already acknowledged for this period. */
+  acknowledgedBreaks: string[];
+  /** Underlying ledger reconciliation snapshot. */
+  reconciliation: LedgerReconciliationResult;
+}
+
+/** An operator acknowledgement of an unreconciled break for a period. */
+export interface BreakAcknowledgement {
+  periodId: string;
+  breakKey: string;
+  acknowledgedBy: string;
+  reason?: string;
+  acknowledgedAt?: string;
+}
+
+/**
  * Audit-safe reconciliation: cross-reference attestation and payout state
  * to identify silently diverged records. Does not modify state, only logs conflicts.
  */
@@ -464,6 +491,134 @@ export class ReconciliationEngine {
       logError("Double-entry ledger reconciliation pass failed", error);
       throw error;
     }
+  }
+
+  /**
+   * Period close gate (issue #1067): evaluates whether an accounting period
+   * may be closed. Reconciliation must be clean; otherwise every unreconciled
+   * break must have an explicit operator acknowledgement recorded for the
+   * period. Read-only: never mutates ledger or period state.
+   */
+  async checkPeriodCloseGate(
+    periodId: string,
+  ): Promise<PeriodCloseGateResult> {
+    const reconciliation = await this.reconcileLedger();
+
+    // Derive stable break keys from the reconciliation snapshot so that
+    // acknowledgements survive re-runs of the reconciliation pass.
+    const breaks: string[] = [];
+    for (const journal of reconciliation.unbalancedJournals) {
+      breaks.push(`unbalanced_journal:${journal.journalId}`);
+    }
+    for (const discrepancy of reconciliation.discrepancies) {
+      if (discrepancy.startsWith("chw_payable")) {
+        breaks.push("discrepancy:chw_payable");
+      } else if (discrepancy.startsWith("chw_settled")) {
+        breaks.push("discrepancy:chw_settled");
+      } else if (!discrepancy.includes("journal(s) do not balance")) {
+        breaks.push(`discrepancy:${discrepancy}`);
+      }
+    }
+
+    const clean = breaks.length === 0;
+
+    let acknowledgedBreaks: string[] = [];
+    if (!clean) {
+      const { data: acks, error: acksError } = await this.client
+        .from("period_break_acknowledgements")
+        .select("break_key")
+        .eq("period_id", periodId);
+
+      if (acksError) {
+        throw new Error(
+          `fetch period_break_acknowledgements: ${acksError.message}`,
+        );
+      }
+
+      const ackSet = new Set(
+        (acks || []).map((row: any) => row.break_key as string),
+      );
+      acknowledgedBreaks = breaks.filter((key) => ackSet.has(key));
+    }
+
+    const unacknowledgedBreaks = breaks.filter(
+      (key) => !acknowledgedBreaks.includes(key),
+    );
+
+    const result: PeriodCloseGateResult = {
+      clean,
+      canClose: clean || unacknowledgedBreaks.length === 0,
+      unacknowledgedBreaks,
+      acknowledgedBreaks,
+      reconciliation,
+    };
+
+    if (result.canClose) {
+      logInfo("Period close gate passed", {
+        periodId,
+        clean,
+        acknowledgedCount: acknowledgedBreaks.length,
+      });
+    } else {
+      logWarn("Period close gate blocked by unreconciled breaks", {
+        periodId,
+        unacknowledgedBreaks,
+      });
+    }
+
+    return result;
+  }
+
+  /**
+   * Records an operator acknowledgement for an unreconciled break so the
+   * period close workflow can proceed despite it (issue #1067). Idempotent:
+   * re-acknowledging the same break updates the reason/actor.
+   */
+  async acknowledgeBreak(
+    acknowledgement: BreakAcknowledgement,
+  ): Promise<BreakAcknowledgement> {
+    const { periodId, breakKey, acknowledgedBy, reason } = acknowledgement;
+
+    if (!periodId || !breakKey) {
+      throw new Error("acknowledgeBreak requires periodId and breakKey");
+    }
+    if (!acknowledgedBy) {
+      throw new Error("acknowledgeBreak requires acknowledgedBy");
+    }
+
+    const { data, error } = await this.client
+      .from("period_break_acknowledgements")
+      .upsert(
+        {
+          period_id: periodId,
+          break_key: breakKey,
+          acknowledged_by: acknowledgedBy,
+          reason: reason ?? null,
+        },
+        { onConflict: "period_id,break_key" },
+      )
+      .select("period_id, break_key, acknowledged_by, reason, acknowledged_at")
+      .single();
+
+    if (error) {
+      throw new Error(
+        `acknowledge period break: ${error.message}`,
+      );
+    }
+
+    logInfo("Acknowledged unreconciled break for period close", {
+      periodId,
+      breakKey,
+      acknowledgedBy,
+    });
+
+    return {
+      periodId: (data as any).period_id,
+      breakKey: (data as any).break_key,
+      acknowledgedBy: (data as any).acknowledged_by,
+      reason: (data as any).reason ?? undefined,
+      acknowledgedAt: (data as any).acknowledged_at ?? undefined,
+    };
   }
 
   /**

@@ -1,3 +1,5 @@
+import Link from "next/link";
+
 import { PIN_GATEABLE_FIELDS } from "@/lib/emergency/card-pin";
 import { formatDateTime } from "@/lib/format/datetime";
 import { buildEmergencyContactMessage } from "@/lib/emergency/notify-contacts";
@@ -106,6 +108,14 @@ export function PrivacyControls({
         <p className="text-sm text-zinc-600 dark:text-zinc-400">
           Choose future uses of your data. Withdrawal does not erase historical
           consent events.
+        </p>
+        <p className="mt-2 text-sm">
+          <Link
+            href="/profile/privacy/data-map"
+            className="underline underline-offset-2"
+          >
+            See where your data goes
+          </Link>
         </p>
       </div>
       <div className="flex flex-col gap-3">

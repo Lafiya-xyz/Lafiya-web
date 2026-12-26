@@ -1,0 +1,138 @@
+# Retention policy as code (Issue #1045).
+#
+# Every public table must have an entry here. `npm run retention:check` fails
+# CI when a table has no rule, when a rule matches no table, or when a
+# key/age column does not exist on its table.
+#
+# Fields per table (flow mapping on one line):
+#   retain      P<n>D (e.g. P90D) | until_account_deleted | forever
+#   category    id from `categories` below; drives the privacy page
+#   basis       why the data is kept (short, reviewable)
+#   key_column  the subject/owner column (user_id), or `none`
+#   age_column  timestamp the P<n>D clock runs from (required for P<n>D only)
+#   mechanism   purge_job (generic job, lib/jobs/retention-purge.ts)
+#               | partition_drop (whole partitions dropped by SQL)
+#               | none (declared but not enforced by code yet)
+#
+# Keys ending in `*` match a family of tables (dynamically created partitions).
+#
+# Legal holds: purge_job honors `public.legal_holds` for the rows it deletes.
+#
+# Durations and bases are proposals for privacy/legal review. Backups are out
+# of scope (covered by crypto-shredding).
+#
+# This file uses a restricted YAML subset parsed by scripts/retention-policy.mjs
+# so the repo needs no YAML dependency. Keep to: `key:` blocks indented two
+# spaces, and one-line flow mappings with bare or double-quoted scalars.
+
+categories:
+  account: "Account and profile details"
+  clinical: "Health records and clinical annotations"
+  emergency: "Emergency card and access records"
+  notifications: "Notifications and contact messages"
+  verification: "CHW verification and fraud-prevention records"
+  guardianship: "Dependant and guardian relationships"
+  payments: "Payout and payment reconciliation records"
+  chain: "Blockchain indexing and attestation state"
+  partner: "Partner integration records"
+  operations: "Operational, security and rate-limit records"
+  audit: "Audit and accountability logs"
+  legal: "Legal hold register"
+
+tables:
+  public.profiles: { retain: until_account_deleted, category: account, key_column: user_id, mechanism: none, basis: "Profile is needed while the account exists; deleted with the account." }
+  public.profile_secrets: { retain: until_account_deleted, category: account, key_column: user_id, mechanism: none, basis: "Patient-specific secret; not retained after account deletion." }
+  public.consent_logs_legacy: { retain: until_account_deleted, category: account, key_column: user_id, mechanism: none, basis: "Legacy consent evidence, removed with the account." }
+  public.consent_purposes: { retain: forever, category: account, key_column: none, mechanism: none, basis: "Catalogue of consent purposes; contains no personal data." }
+  public.consent_events: { retain: until_account_deleted, category: account, key_column: user_id, mechanism: none, basis: "Consent history, removed with the account." }
+  public.record_revisions: { retain: until_account_deleted, category: clinical, key_column: user_id, mechanism: none, basis: "Patient record revisions, removed with the account." }
+  public.user_sessions: { retain: until_account_deleted, category: account, key_column: user_id, mechanism: none, basis: "Session metadata, removed with the account." }
+  public.idempotency_keys: { retain: until_account_deleted, category: operations, key_column: user_id, mechanism: none, basis: "Request replay keys, removed with the account." }
+  public.user_notifications: { retain: until_account_deleted, category: notifications, key_column: user_id, mechanism: none, basis: "In-app notifications for the account." }
+  public.notification_preferences: { retain: until_account_deleted, category: notifications, key_column: user_id, mechanism: none, basis: "Notification choices for the account." }
+  public.notification_preference_audit: { retain: until_account_deleted, category: notifications, key_column: user_id, mechanism: none, basis: "Changes to notification choices, removed with the account." }
+  public.account_notification_outbox: { retain: until_account_deleted, category: notifications, key_column: user_id, mechanism: none, basis: "Unsent account notification metadata, removed with the account." }
+  public.email_suppressions: { retain: forever, category: notifications, key_column: none, mechanism: none, basis: "Keeps opted-out addresses suppressed so they are not emailed again." }
+  public.emergency_contact_notification_events: { retain: P90D, category: notifications, key_column: user_id, age_column: sent_at, mechanism: purge_job, basis: "Records that emergency contacts were notified; kept 90 days." }
+  public.reattestation_requests: { retain: until_account_deleted, category: verification, key_column: user_id, mechanism: none, basis: "Re-attestation requests, removed with the account." }
+  public.stellar_indexer_cursors: { retain: forever, category: chain, key_column: none, mechanism: none, basis: "Indexer position on the public ledger; no personal data." }
+  public.chw_payout_observations: { retain: forever, category: chain, key_column: none, mechanism: none, basis: "Public ledger observations used for payout reconciliation." }
+  public.chw_payouts: { retain: forever, category: payments, key_column: none, mechanism: none, basis: "Financial and payment reconciliation; the account link is nulled on deletion." }
+  public.payout_hold_policies: { retain: forever, category: payments, key_column: none, mechanism: none, basis: "Payout policy configuration; no personal data." }
+  public.payout_obligations: { retain: forever, category: payments, key_column: none, mechanism: none, basis: "Payout obligation ledger required for financial audit." }
+  public.payout_settlements: { retain: forever, category: payments, key_column: none, mechanism: none, basis: "Settlement ledger required for financial audit." }
+  public.payout_evidence: { retain: forever, category: payments, key_column: none, mechanism: none, basis: "Payout evidence required for financial audit." }
+  public.payout_receivables: { retain: forever, category: payments, key_column: none, mechanism: none, basis: "Receivables required for financial audit and recovery." }
+  public.payout_recovery_config: { retain: forever, category: payments, key_column: none, mechanism: none, basis: "Recovery configuration; no personal data." }
+  public.payout_recovery_entries: { retain: forever, category: payments, key_column: none, mechanism: none, basis: "Recovery ledger required for financial audit." }
+  public.payout_writeoff_requests: { retain: forever, category: payments, key_column: none, mechanism: none, basis: "Write-off decisions required for financial audit." }
+  public.payout_recovery_audit: { retain: forever, category: audit, key_column: none, mechanism: none, basis: "Recovery audit trail; no personal data." }
+  public.chw_payout_tier_limits: { retain: forever, category: payments, key_column: none, mechanism: none, basis: "Payout tier configuration; no personal data." }
+  public.fx_rate_snapshots: { retain: forever, category: payments, key_column: none, mechanism: none, basis: "Exchange-rate history used to value payouts." }
+  public.chw_identities: { retain: forever, category: verification, key_column: none, mechanism: none, basis: "Verification status kept for fraud prevention; credential material and contact details are removed." }
+  public.chw_address_bindings: { retain: until_account_deleted, category: verification, key_column: user_id, mechanism: none, basis: "Address bindings and proofs, removed with the CHW identity." }
+  public.chw_fraud_flags: { retain: until_account_deleted, category: verification, key_column: user_id, mechanism: none, basis: "Fraud findings, removed when the CHW account is erased." }
+  public.fraud_rule_definitions: { retain: forever, category: verification, key_column: none, mechanism: none, basis: "Fraud rule configuration; no personal data." }
+  public.chw_service_areas: { retain: until_account_deleted, category: verification, key_column: user_id, mechanism: none, basis: "CHW service areas, removed with the account." }
+  public.verification_requests: { retain: until_account_deleted, category: verification, key_column: user_id, mechanism: none, basis: "Verification requests, removed with the account." }
+  public.verification_intents: { retain: until_account_deleted, category: verification, key_column: user_id, mechanism: none, basis: "Verification intents for the CHW account." }
+  public.trust_decisions: { retain: forever, category: verification, key_column: none, mechanism: none, basis: "Trust decisions kept for protocol audit; no personal data." }
+  public.attester_key_compromises: { retain: forever, category: verification, key_column: none, mechanism: none, basis: "Key compromise record required for security audit." }
+  public.attestation_review_notifications: { retain: P90D, category: verification, key_column: user_id, age_column: created_at, mechanism: none, basis: "Review notifications kept 90 days." }
+  public.chw_organizations: { retain: forever, category: verification, key_column: none, mechanism: none, basis: "Organisation records kept for operational audit." }
+  public.chw_org_members: { retain: until_account_deleted, category: verification, key_column: user_id, mechanism: none, basis: "Organisation membership, removed with the account." }
+  public.chw_org_invites: { retain: P90D, category: verification, key_column: none, age_column: created_at, mechanism: none, basis: "Organisation invitations expire and are kept 90 days." }
+  public.chw_org_areas: { retain: forever, category: verification, key_column: none, mechanism: none, basis: "Organisation area definitions; no personal data." }
+  public.chw_area_assignments: { retain: until_account_deleted, category: verification, key_column: user_id, mechanism: none, basis: "Area assignments for the CHW account." }
+  public.chw_org_audit_log: { retain: forever, category: audit, key_column: none, mechanism: none, basis: "Organisation audit trail; actor linkage removed on erasure." }
+  public.chw_spot_checks: { retain: until_account_deleted, category: verification, key_column: user_id, mechanism: none, basis: "Spot-check results for the CHW account." }
+  public.chw_spot_check_fields: { retain: until_account_deleted, category: verification, key_column: none, mechanism: none, basis: "Spot-check field results, removed with their spot check." }
+  public.spot_check_policy: { retain: forever, category: verification, key_column: none, mechanism: none, basis: "Sampling policy configuration; no personal data." }
+  public.card_access_events: { retain: P90D, category: emergency, key_column: user_id, age_column: observed_at, mechanism: partition_drop, basis: "Emergency card access log, kept 90 days." }
+  public.card_access_events_*: { retain: P90D, category: emergency, key_column: user_id, age_column: observed_at, mechanism: partition_drop, basis: "Monthly partitions of the emergency card access log, kept 90 days." }
+  public.emergency_capabilities: { retain: until_account_deleted, category: emergency, key_column: user_id, mechanism: none, basis: "Active and past emergency shares, removed with the account." }
+  public.emergency_capability_pins: { retain: until_account_deleted, category: emergency, key_column: user_id, mechanism: none, basis: "Card PIN second-factor state, removed with the account." }
+  public.break_glass_accesses: { retain: until_account_deleted, category: emergency, key_column: user_id, mechanism: none, basis: "Emergency access records, removed with the patient account." }
+  public.attestation_evidence: { retain: forever, category: chain, key_column: none, mechanism: none, basis: "Attestation hashes; immutable by design and contain no health data." }
+  public.ledger_attestation_evidence: { retain: forever, category: chain, key_column: none, mechanism: none, basis: "Attestation hashes; immutable by design and contain no health data." }
+  public.ledger_checkpoints: { retain: forever, category: chain, key_column: none, mechanism: none, basis: "Ledger checkpoints; no personal data." }
+  public.conflicting_observations: { retain: forever, category: chain, key_column: none, mechanism: none, basis: "Ledger observation conflicts kept for protocol audit." }
+  public.protocol_epochs: { retain: forever, category: chain, key_column: none, mechanism: none, basis: "Protocol epoch configuration; no personal data." }
+  public.protocol_quarantine: { retain: forever, category: chain, key_column: none, mechanism: none, basis: "Quarantined protocol events kept for audit." }
+  public.protocol_indexer_checkpoints: { retain: forever, category: chain, key_column: none, mechanism: none, basis: "Indexer position; no personal data." }
+  public.attestation_contract_admin_events: { retain: forever, category: chain, key_column: none, mechanism: none, basis: "Contract governance events; public on-chain data." }
+  public.attestation_contract_trust_state: { retain: forever, category: chain, key_column: none, mechanism: none, basis: "Contract trust state; public on-chain data." }
+  public.patient_blocking_keys: { retain: until_account_deleted, category: account, key_column: user_id, mechanism: none, basis: "Keyed duplicate-detection hashes, removed with the account." }
+  public.account_merge_requests: { retain: until_account_deleted, category: account, key_column: user_id, mechanism: none, basis: "In-progress merge requests, removed with either account." }
+  public.account_merge_audit: { retain: forever, category: audit, key_column: none, mechanism: none, basis: "Verified merge audit for dispute and fraud resolution; opaque IDs only." }
+  public.dependants: { retain: until_account_deleted, category: guardianship, key_column: user_id, mechanism: none, basis: "Dependant profiles, removed with the guardian account." }
+  public.guardianships: { retain: until_account_deleted, category: guardianship, key_column: user_id, mechanism: none, basis: "Guardian relationships, removed with the guardian account." }
+  public.guardian_consents: { retain: until_account_deleted, category: guardianship, key_column: user_id, mechanism: none, basis: "Guardian consent evidence, removed with the account." }
+  public.guardian_audit_log: { retain: forever, category: audit, key_column: none, mechanism: none, basis: "Safeguarding audit trail; actor linkage removed on erasure." }
+  public.walk_in_cards: { retain: until_account_deleted, category: emergency, key_column: user_id, mechanism: none, basis: "Walk-in card claims, removed with the account." }
+  public.wallet_passes: { retain: until_account_deleted, category: account, key_column: user_id, mechanism: none, basis: "Wallet pass records, removed with the account." }
+  public.wallet_pass_registrations: { retain: until_account_deleted, category: account, key_column: user_id, mechanism: none, basis: "Wallet device registrations, removed with the account." }
+  public.clinician_annotations: { retain: until_account_deleted, category: clinical, key_column: user_id, mechanism: none, basis: "Clinician annotations, removed with the patient account." }
+  public.bulk_export_jobs: { retain: P30D, category: account, key_column: user_id, age_column: created_at, mechanism: none, basis: "Data export jobs and files are short-lived." }
+  public.short_links: { retain: P90D, category: operations, key_column: none, age_column: created_at, mechanism: none, basis: "Short links expire and are kept 90 days." }
+  public.audit_explorer_queries: { retain: P365D, category: audit, key_column: none, age_column: created_at, mechanism: none, basis: "Operator query history kept one year for audit." }
+  public.operator_audit_log: { retain: forever, category: audit, key_column: none, mechanism: none, basis: "Operator actions kept for accountability." }
+  public.partner_api_keys: { retain: forever, category: partner, key_column: none, mechanism: none, basis: "Partner key metadata; secrets are stored hashed." }
+  public.partner_api_quota_windows: { retain: P1D, category: partner, key_column: none, age_column: updated_at, mechanism: none, basis: "Rolling quota counters; short-lived." }
+  public.partner_api_usage: { retain: P90D, category: partner, key_column: none, age_column: created_at, mechanism: none, basis: "Partner usage metering kept 90 days." }
+  public.partner_webhook_endpoints: { retain: forever, category: partner, key_column: none, mechanism: none, basis: "Registered partner webhook endpoints; configuration only." }
+  public.partner_webhook_deliveries: { retain: P90D, category: partner, key_column: none, age_column: created_at, mechanism: none, basis: "Webhook delivery log kept 90 days." }
+  public.outbox: { retain: P90D, category: operations, key_column: none, age_column: created_at, mechanism: partition_drop, basis: "Transactional outbox; partitions dropped after the hard retention window." }
+  public.outbox_*: { retain: P90D, category: operations, key_column: none, age_column: created_at, mechanism: partition_drop, basis: "Monthly outbox partitions; dropped after the hard retention window." }
+  public.notification_deliveries: { retain: P90D, category: notifications, key_column: none, age_column: created_at, mechanism: partition_drop, basis: "Delivery log for notifications; partitions dropped after the hard retention window." }
+  public.notification_deliveries_*: { retain: P90D, category: notifications, key_column: none, age_column: created_at, mechanism: partition_drop, basis: "Monthly delivery partitions; dropped after the hard retention window." }
+  public.rate_limits: { retain: P1D, category: operations, key_column: none, age_column: updated_at, mechanism: none, basis: "Sign-in rate-limit counters; purged when idle." }
+  public.frequency_limits: { retain: P1D, category: operations, key_column: none, age_column: window_start, mechanism: none, basis: "Frequency-limit windows; purged after the window closes." }
+  public.gcra_limits: { retain: P1D, category: operations, key_column: none, age_column: updated_at, mechanism: none, basis: "Rate-limit state; short-lived." }
+  public.job_leases: { retain: P30D, category: operations, key_column: none, age_column: updated_at, mechanism: none, basis: "Job lease bookkeeping; no personal data." }
+  public.cdc_consumer_checkpoints: { retain: forever, category: operations, key_column: none, mechanism: none, basis: "Replication checkpoints; no personal data." }
+  public.data_quality_runs: { retain: P90D, category: operations, key_column: none, age_column: created_at, mechanism: none, basis: "Data-quality run history kept 90 days." }
+  public.data_quality_observations: { retain: P90D, category: operations, key_column: none, age_column: created_at, mechanism: none, basis: "Data-quality observations kept 90 days." }
+  public.data_quality_alerts: { retain: P90D, category: operations, key_column: none, age_column: created_at, mechanism: none, basis: "Data-quality alerts kept 90 days." }
+  public.funnel_daily_counts: { retain: forever, category: operations, key_column: none, mechanism: none, basis: "Aggregated daily counts; no personal data." }
+  public.legal_holds: { retain: forever, category: legal, key_column: none, mechanism: none, basis: "Register of legal holds; must outlive the data it holds." }

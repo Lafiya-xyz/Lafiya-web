@@ -20,6 +20,10 @@ function fakeDeps() {
       resetRateLimit: async (key) => void calls.push(`reset:${key}`),
       setFlag: async (key, enabled) =>
         void calls.push(`flag:${key}:${enabled}`),
+      emergencyCardAsOf: async (i) => {
+        calls.push(`card:${i.subjectId}:${i.validAt}:${i.recordedAt}`);
+        return { envelope: { fullName: "Test" } };
+      },
       audit: async (e) => void audits.push(e),
     },
   };
@@ -30,6 +34,14 @@ const ARGS: Record<string, string[]> = {
   "outbox:requeue": ["--id", "00000000-0000-0000-0000-000000000001"],
   "rate-limit:reset": ["--key", "attestation-lookup:203.0.113.7"],
   "flag:set": ["--key", "payouts", "--enabled", "false"],
+  "card:as-of": [
+    "--subject",
+    "00000000-0000-0000-0000-000000000001",
+    "--valid-at",
+    "2026-12-01T10:00:00Z",
+    "--recorded-at",
+    "2026-12-01T10:05:00Z",
+  ],
 };
 
 describe("operator CLI", () => {
