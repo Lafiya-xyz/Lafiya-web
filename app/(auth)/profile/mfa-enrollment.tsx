@@ -4,6 +4,8 @@ import { useEffect, useState } from "react";
 
 import { createClient } from "@/lib/supabase/client";
 
+import { rotateCurrentSession } from "./sessions-actions";
+
 type EnrollmentState =
   | { step: "loading" }
   | { step: "disabled" }
@@ -88,6 +90,9 @@ export function MfaEnrollment() {
         );
         return;
       }
+      // Issue #1031: enrollment elevates the session to aal2, so rotate its
+      // refresh token. Best effort, as in the step-up dialog.
+      await rotateCurrentSession("mfa_enrolled");
       setCode("");
       await refresh();
     } finally {

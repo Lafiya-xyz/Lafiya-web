@@ -4,6 +4,8 @@ import { useEffect, useRef, useState } from "react";
 
 import { createClient } from "@/lib/supabase/client";
 
+import { rotateCurrentSession } from "./sessions-actions";
+
 /**
  * Issue #522: mounted (only) by any of the four high-impact-action paths
  * (delete account, regenerate card id, repair verification secret, export
@@ -66,6 +68,12 @@ export function StepUpChallenge({
         setError("That code didn't work. Check your authenticator app and try again.");
         return;
       }
+
+      // Issue #1031: the session was just elevated to aal2. Replace its
+      // refresh token so the pre-verify token stops working. Best effort:
+      // the step-up itself succeeded, so a rotation failure is logged
+      // server-side and does not block the user.
+      await rotateCurrentSession("mfa_step_up");
 
       setCode("");
       suppressNextCloseRef.current = true;

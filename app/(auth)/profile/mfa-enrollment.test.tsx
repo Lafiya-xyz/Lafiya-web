@@ -27,6 +27,10 @@ vi.mock("@/lib/supabase/client", () => ({
   }),
 }));
 
+vi.mock("./sessions-actions", () => ({
+  rotateCurrentSession: vi.fn().mockResolvedValue({}),
+}));
+
 import { MfaEnrollment } from "./mfa-enrollment";
 
 const VERIFIED_FACTOR = { id: "factor-1", status: "verified" };

@@ -7,6 +7,12 @@ import {
 
 import { clientEnv } from "@/lib/env";
 import {
+  currentSessionEpoch,
+  isSessionEpochStale,
+  sessionEpochFromAccessToken,
+} from "@/lib/sessions/epoch";
+import { rotateSession } from "@/lib/sessions/rotate";
+import {
   createSessionTouchThrottle,
   sessionIdFromAccessToken,
 } from "@/lib/sessions/throttle";
@@ -29,7 +35,7 @@ function getAdminRoles(user: { app_metadata?: Record<string, unknown> } | null) 
   );
 }
 
-export async function proxy(request: NextRequest) {
+export async function proxy(request: NextRequest, event?: NextFetchEvent) {
   // Issue #520: this is a high-frequency, unauthenticated, browser-fired
   // endpoint -- it must never wait on (or be redirected by) the session
   // check below, so it is excluded from the whole auth pipeline, not just
@@ -64,9 +70,29 @@ export async function proxy(request: NextRequest) {
   // getUser() (not getSession()) revalidates the token against the auth
   // server on every request rather than trusting a potentially-stale JWT —
   // required reading before touching this: https://supabase.com/docs/guides/auth/server-side/nextjs
-  const {
+  let {
     data: { user },
   } = await supabase.auth.getUser();
+
+  if (user) {
+    const {
+      data: { session },
+    } = await supabase.auth.getSession();
+
+    // Issue #1031: a role grant or revocation bumps the user's session epoch.
+    // A session issued under an older epoch rotates here, before any
+    // role-gated check, so its next request carries the current claims. If
+    // the rotation fails, the session is treated as signed out.
+    if (
+      isSessionEpochStale(
+        sessionEpochFromAccessToken(session?.access_token),
+        currentSessionEpoch(user),
+      )
+    ) {
+      const { rotated } = await rotateSession(supabase, "role_change");
+      if (!rotated) user = null;
+    }
+  }
 
   if (user) {
     // Last-seen for the sessions panel (#523). getUser() above has already

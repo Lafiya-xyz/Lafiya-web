@@ -18,7 +18,12 @@ vi.mock("@/lib/supabase/client", () => ({
   }),
 }));
 
+vi.mock("./sessions-actions", () => ({
+  rotateCurrentSession: vi.fn().mockResolvedValue({}),
+}));
+
 import { StepUpChallenge } from "./step-up-challenge";
+import { rotateCurrentSession } from "./sessions-actions";
 
 const VERIFIED_FACTOR = { id: "factor-1", status: "verified" };
 
@@ -80,6 +85,8 @@ describe("StepUpChallenge", () => {
     );
     await waitFor(() => expect(onVerified).toHaveBeenCalledTimes(1));
     expect(onCancel).not.toHaveBeenCalled();
+    // Issue #1031: the elevated session rotates its refresh token.
+    expect(rotateCurrentSession).toHaveBeenCalledWith("mfa_step_up");
   });
 
   it("shows an error and does not call onVerified when the code is rejected", async () => {

@@ -4,6 +4,7 @@ import { revalidatePath } from "next/cache";
 import { z } from "zod";
 
 import { logError } from "@/lib/logging/logger";
+import { rotateSession } from "@/lib/sessions/rotate";
 import { sessionIdFromAccessToken } from "@/lib/sessions/throttle";
 import { createClient } from "@/lib/supabase/server";
 
@@ -75,6 +76,38 @@ export async function revokeSession(
       ? "That device has been signed out."
       : "That device was already signed out.",
   };
+}
+
+// Only the transitions the browser completes itself. Role changes rotate
+// server-side through the session epoch in proxy.ts.
+const clientRotationReasonSchema = z.enum(["mfa_step_up", "mfa_enrolled"]);
+
+/**
+ * Issue #1031: replaces this device's refresh token once an MFA step-up or
+ * enrollment has finished in the browser. The pre-verify token is revoked by
+ * the refresh, so a copy taken before the elevation stops working.
+ */
+export async function rotateCurrentSession(
+  reason: unknown,
+): Promise<SessionActionState> {
+  const parsed = clientRotationReasonSchema.safeParse(reason);
+  if (!parsed.success) {
+    return { error: "We couldn't secure this session. Please try again." };
+  }
+
+  const supabase = await createClient();
+  const {
+    data: { user },
+  } = await supabase.auth.getUser();
+  if (!user) {
+    return { error: "Your session has expired. Please sign in again." };
+  }
+
+  const { rotated } = await rotateSession(supabase, parsed.data);
+  if (!rotated) {
+    return { error: "We couldn't secure this session. Please try again." };
+  }
+  return {};
 }
 
 /** "Sign out everywhere else": ends every session except this one. */
