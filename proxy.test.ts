@@ -58,3 +58,39 @@ describe("proxy headers for /card/[id]", () => {
     );
   });
 });
+
+describe("proxy cache headers for authenticated routes (#1047)", () => {
+  // Every authenticated route must be served `no-store` so Back after
+  // sign-out cannot restore PHI from the HTTP or back/forward cache.
+  const AUTHENTICATED_PATHS = [
+    "/profile",
+    "/profile/privacy",
+    "/profile/security",
+    "/profile/consent/history",
+  ];
+
+  it.each(AUTHENTICATED_PATHS)(
+    "serves %s as private, no-store for a signed-in user",
+    async (pathname) => {
+      const { createServerClient } = await import("@supabase/ssr");
+      vi.mocked(createServerClient).mockReturnValueOnce({
+        auth: {
+          getUser: vi.fn().mockResolvedValue({
+            data: { user: { id: "user-1", app_metadata: {} } },
+          }),
+          getSession: vi.fn().mockResolvedValue({ data: { session: null } }),
+        },
+        rpc: vi.fn(),
+      } as never);
+
+      const response = await proxy(
+        new NextRequest(`http://localhost:3000${pathname}`),
+      );
+
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe(
+        "private, no-store, max-age=0",
+      );
+    },
+  );
+});

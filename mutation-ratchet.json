@@ -1,0 +1,7 @@
+{
+  "break": 0,
+  "perFileFloor": {
+    "lib/emergency/capability.ts": 85,
+    "lib/emergency/break-glass.ts": 85
+  }
+}

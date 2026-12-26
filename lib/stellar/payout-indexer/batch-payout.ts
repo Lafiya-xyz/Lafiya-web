@@ -46,7 +46,11 @@ import {
   type Transaction,
 } from "@stellar/stellar-sdk";
 
-import { computeReleasableBalance } from "./stroops";
+import {
+  nextValidPayoutWindow,
+  type PayoutCalendar,
+  type PayoutWindow,
+} from "../../payouts/calendar";
 
 export const DEFAULT_MAX_OPERATIONS_PER_TRANSACTION = 100;
 export const MAX_ALLOWED_OPERATIONS_PER_TRANSACTION = 100;
@@ -510,4 +514,132 @@ function extractOperationCodes(err: unknown): string[] {
   const response = (err as { response?: { data?: { extras?: { result_codes?: { operations?: string[] } } } } })
     ?.response;
   return response?.data?.extras?.result_codes?.operations ?? ["unknown_error"];
+}
+
+/**
+ * How a batch that lands inside a hold window interacts with the business-day
+ * calendar (issue #1063).
+ *
+ *  - `defer`: the batch is pushed to the next valid payout window after the
+ *    hold window ends. Use this when the hold is a compliance/fraud freeze and
+ *    paying during it is not permitted.
+ *  - `pay_immediately`: the hold window is ignored for scheduling purposes and
+ *    the batch is scheduled at the next valid window from `now`. Use this when
+ *    the hold is informational (e.g. a soft review flag) and the CHW should
+ *    still be paid on the next business day.
+ */
+export type HoldWindowPolicy = "defer" | "pay_immediately";
+
+export interface ScheduledPayoutBatch {
+  /** Stable, deterministic schedule key for this batch (idempotency key). */
+  scheduleKey: string;
+  obligationIds: string[];
+  /** The window the batch is scheduled into. */
+  window: PayoutWindow;
+  /** ISO-8601 instant the batch is expected to settle on-chain. */
+  expectedSettlementAt: string;
+  /** Human-facing "expected in your account by" date (YYYY-MM-DD, Africa/Lagos). */
+  expectedInAccountBy: string;
+  /** True when the batch was shifted off its requested date by the calendar. */
+  shifted: boolean;
+}
+
+export interface PayoutScheduleRequest {
+  obligationIds: string[];
+  /** Requested settlement instant (ISO-8601). Defaults to `now`. */
+  requestedAt?: string;
+  /** Anchor (payout provider) the batch settles through. */
+  anchorId: string;
+  /** Optional hold window that overlaps the requested date. */
+  holdWindow?: { start: string; end: string } | null;
+  holdPolicy?: HoldWindowPolicy;
+}
+
+export interface PayoutSchedulerConfig {
+  calendar: PayoutCalendar;
+  /** Injected clock for deterministic tests. Defaults to `() => new Date()`. */
+  now?: () => Date;
+}
+
+/**
+ * Deterministic schedule key for a batch. Recomputing the schedule for the
+ * same obligation set always yields the same key, so rescheduling pending
+ * batches after an override-table change is idempotent.
+ */
+export function payoutScheduleKey(obligationIds: string[]): string {
+  const ids = [...obligationIds].sort();
+  return createHash("sha256")
+    .update(`lafiya-payout-schedule:v1:${ids.join(",")}`)
+    .digest("hex");
+}
+
+/**
+ * Schedules a payout batch against the business-day calendar (issue #1063).
+ *
+ * The requested instant is shifted to the next valid payout window for the
+ * anchor, honouring the configured hold-window policy. The returned
+ * `expectedInAccountBy` date is what CHW notifications and the history view
+ * display.
+ */
+export function schedulePayoutBatch(
+  request: PayoutScheduleRequest,
+  config: PayoutSchedulerConfig,
+): ScheduledPayoutBatch {
+  const now = config.now ? config.now() : new Date();
+  const requested = request.requestedAt ? new Date(request.requestedAt) : now;
+  if (Number.isNaN(requested.getTime())) {
+    throw new Error(`invalid requestedAt: ${request.requestedAt}`);
+  }
+
+  const policy: HoldWindowPolicy = request.holdPolicy ?? "defer";
+  let effectiveRequested = requested;
+
+  if (request.holdWindow && policy === "defer") {
+    const holdStart = new Date(request.holdWindow.start);
+    const holdEnd = new Date(request.holdWindow.end);
+    if (effectiveRequested >= holdStart && effectiveRequested <= holdEnd) {
+      // Push past the end of the hold window; the calendar then snaps to the
+      // next valid business day / anchor cut-off.
+      effectiveRequested = new Date(holdEnd.getTime() + 1);
+    }
+  }
+
+  const window = nextValidPayoutWindow(config.calendar, {
+    anchorId: request.anchorId,
+    from: effectiveRequested,
+  });
+
+  const expectedSettlementAt = window.settlementAt.toISOString();
+  const expectedInAccountBy = window.expectedInAccountBy;
+
+  return {
+    scheduleKey: payoutScheduleKey(request.obligationIds),
+    obligationIds: [...request.obligationIds].sort(),
+    window,
+    expectedSettlementAt,
+    expectedInAccountBy,
+    shifted: window.settlementAt.getTime() !== requested.getTime(),
+  };
+}
+
+/**
+ * Recomputes schedules for a set of pending batches after the calendar's
+ * override table changes (issue #1063 acceptance criterion).
+ *
+ * Idempotent: batches whose schedule key and computed window are unchanged are
+ * returned with `changed: false` and callers can skip persisting them.
+ */
+export function reschedulePendingBatches(
+  pending: PayoutScheduleRequest[],
+  config: PayoutSchedulerConfig,
+): Array<{ schedule: ScheduledPayoutBatch; changed: boolean }> {
+  return pending.map((request) => {
+    const schedule = schedulePayoutBatch(request, config);
+    const previous = request.requestedAt ? new Date(request.requestedAt) : null;
+    const changed =
+      previous === null ||
+      Number.isNaN(previous.getTime()) ||
+      previous.getTime() !== schedule.window.settlementAt.getTime();
+    return { schedule, changed };
+  });
 }

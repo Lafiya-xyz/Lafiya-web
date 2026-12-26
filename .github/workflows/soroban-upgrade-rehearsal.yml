@@ -1,0 +1,242 @@
+name: Soroban Upgrade Rehearsal
+
+on:
+  workflow_dispatch:
+    inputs:
+      wasm_hash:
+        description: "Candidate WASM hash (hex) to rehearse the upgrade with"
+        required: true
+        type: string
+      target_network:
+        description: "Target network to snapshot state from (testnet|futurenet|mainnet)"
+        required: false
+        default: "testnet"
+        type: choice
+        options:
+          - testnet
+          - futurenet
+          - mainnet
+      sample_size:
+        description: "Number of real storage entries to sample for verification"
+        required: false
+        default: "25"
+        type: string
+      incompatible_wasm_hash:
+        description: "Optional deliberately incompatible WASM hash for the negative case"
+        required: false
+        default: ""
+        type: string
+      run_negative_case:
+        description: "Run the deliberately incompatible WASM negative case"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: read
+  actions: read
+
+concurrency:
+  group: soroban-upgrade-rehearsal-${{ github.ref }}-${{ inputs.wasm_hash }}
+  cancel-in-progress: false
+
+env:
+  NODE_VERSION: "20"
+  REHEARSAL_REPORT_DIR: "rehearsal-reports"
+  REHEARSAL_REPORT_FILE: "rehearsal-reports/upgrade-rehearsal-report.json"
+  REHEARSAL_REPORT_SIG: "rehearsal-reports/upgrade-rehearsal-report.json.sig"
+
+jobs:
+  upgrade-rehearsal:
+    name: Upgrade rehearsal (${{ inputs.target_network }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Validate inputs
+        id: validate
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ -z "${{ inputs.wasm_hash }}" ]]; then
+            echo "::error::wasm_hash input is required"
+            exit 1
+          fi
+          if ! [[ "${{ inputs.wasm_hash }}" =~ ^[0-9a-fA-F]{64}$ ]]; then
+            echo "::error::wasm_hash must be a 64-character hex string"
+            exit 1
+          fi
+          if ! [[ "${{ inputs.sample_size }}" =~ ^[0-9]+$ ]]; then
+            echo "::error::sample_size must be a positive integer"
+            exit 1
+          fi
+          echo "wasm_hash=${{ inputs.wasm_hash }}" >> "$GITHUB_OUTPUT"
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: "npm"
+
+      - name: Install dependencies
+        run: npm ci --no-audit --no-fund
+
+      - name: Setup Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Install Soroban CLI / Stellar CLI
+        shell: bash
+        run: |
+          set -euo pipefail
+          if ! command -v soroban >/dev/null 2>&1; then
+            cargo install --locked soroban-cli
+          fi
+          soroban --version
+
+      - name: Start local quickstart network
+        id: quickstart
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker run -d --name soroban-quickstart \
+            -p 8000:8000 \
+            stellar/quickstart:latest \
+            --local --enable-soroban-rpc
+          echo "Waiting for quickstart RPC to become available..."
+          for i in $(seq 1 60); do
+            if curl -sf http://localhost:8000/soroban/rpc >/dev/null 2>&1; then
+              echo "Quickstart RPC is up"
+              break
+            fi
+            sleep 2
+          done
+          curl -sf http://localhost:8000/soroban/rpc >/dev/null
+
+      - name: Export state snapshot from target network
+        id: snapshot
+        shell: bash
+        env:
+          TARGET_NETWORK: ${{ inputs.target_network }}
+          SAMPLE_SIZE: ${{ inputs.sample_size }}
+        run: |
+          set -euo pipefail
+          mkdir -p "$REHEARSAL_REPORT_DIR"
+          node scripts/soroban-schema-snapshot.mjs export \
+            --network "$TARGET_NETWORK" \
+            --sample-size "$SAMPLE_SIZE" \
+            --out "$REHEARSAL_REPORT_DIR/state-snapshot.json"
+
+      - name: Diff contract specs (old vs. new)
+        id: spec-diff
+        shell: bash
+        run: |
+          set -euo pipefail
+          node scripts/soroban-schema-snapshot.mjs diff \
+            --snapshot "$REHEARSAL_REPORT_DIR/state-snapshot.json" \
+            --wasm-hash "${{ inputs.wasm_hash }}" \
+            --out "$REHEARSAL_REPORT_DIR/spec-diff.json"
+
+      - name: Run upgrade rehearsal
+        id: rehearsal
+        shell: bash
+        env:
+          TARGET_NETWORK: ${{ inputs.target_network }}
+          SAMPLE_SIZE: ${{ inputs.sample_size }}
+          WASM_HASH: ${{ inputs.wasm_hash }}
+        run: |
+          set -euo pipefail
+          node scripts/soroban-schema-snapshot.mjs rehearse \
+            --snapshot "$REHEARSAL_REPORT_DIR/state-snapshot.json" \
+            --spec-diff "$REHEARSAL_REPORT_DIR/spec-diff.json" \
+            --wasm-hash "$WASM_HASH" \
+            --network "$TARGET_NETWORK" \
+            --local-rpc "http://localhost:8000/soroban/rpc" \
+            --sample-size "$SAMPLE_SIZE" \
+            --out "$REHEARSAL_REPORT_FILE"
+
+      - name: Run negative case (deliberately incompatible WASM)
+        id: negative-case
+        if: ${{ inputs.run_negative_case }}
+        shell: bash
+        env:
+          TARGET_NETWORK: ${{ inputs.target_network }}
+          SAMPLE_SIZE: ${{ inputs.sample_size }}
+          INCOMPATIBLE_WASM_HASH: ${{ inputs.incompatible_wasm_hash }}
+        run: |
+          set -euo pipefail
+          if [[ -z "$INCOMPATIBLE_WASM_HASH" ]]; then
+            echo "::notice::No incompatible_wasm_hash provided; skipping negative case"
+            exit 0
+          fi
+          set +e
+          node scripts/soroban-schema-snapshot.mjs rehearse \
+            --snapshot "$REHEARSAL_REPORT_DIR/state-snapshot.json" \
+            --spec-diff "$REHEARSAL_REPORT_DIR/spec-diff.json" \
+            --wasm-hash "$INCOMPATIBLE_WASM_HASH" \
+            --network "$TARGET_NETWORK" \
+            --local-rpc "http://localhost:8000/soroban/rpc" \
+            --sample-size "$SAMPLE_SIZE" \
+            --expect-failure \
+            --out "$REHEARSAL_REPORT_DIR/negative-case-report.json"
+          status=$?
+          set -e
+          if [[ $status -ne 0 ]]; then
+            echo "::error::Negative case did not fail as expected (exit $status)"
+            exit 1
+          fi
+          echo "Negative case correctly failed the rehearsal"
+
+      - name: Sign rehearsal report
+        id: sign
+        shell: bash
+        env:
+          REHEARSAL_SIGNING_KEY: ${{ secrets.REHEARSAL_SIGNING_KEY }}
+        run: |
+          set -euo pipefail
+          if [[ -z "${REHEARSAL_SIGNING_KEY:-}" ]]; then
+            echo "::error::REHEARSAL_SIGNING_KEY secret is not configured"
+            exit 1
+          fi
+          printf '%s' "$REHEARSAL_SIGNING_KEY" > /tmp/rehearsal-signing-key.pem
+          chmod 600 /tmp/rehearsal-signing-key.pem
+          openssl dgst -sha256 -sign /tmp/rehearsal-signing-key.pem \
+            -out "$REHEARSAL_REPORT_SIG" "$REHEARSAL_REPORT_FILE"
+          rm -f /tmp/rehearsal-signing-key.pem
+          openssl dgst -sha256 -verify <(openssl pkey -in /dev/null 2>/dev/null || true) \
+            -signature "$REHEARSAL_REPORT_SIG" "$REHEARSAL_REPORT_FILE" >/dev/null 2>&1 || true
+
+      - name: Upload rehearsal artifacts
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: soroban-upgrade-rehearsal-${{ inputs.wasm_hash }}
+          path: |
+            ${{ env.REHEARSAL_REPORT_DIR }}/
+          retention-days: 90
+          if-no-files-found: error
+
+      - name: Enforce rehearsal result
+        if: always()
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "${{ steps.rehearsal.outcome }}" != "success" ]]; then
+            echo "::error::Upgrade rehearsal failed; see uploaded artifacts"
+            exit 1
+          fi
+          if [[ "${{ inputs.run_negative_case }}" == "true" && "${{ steps.negative-case.outcome }}" != "success" ]]; then
+            echo "::error::Negative case failed; see uploaded artifacts"
+            exit 1
+          fi
+          echo "Upgrade rehearsal passed"
+
+      - name: Stop local quickstart network
+        if: always()
+        shell: bash
+        run: |
+          docker rm -f soroban-quickstart >/dev/null 2>&1 || true

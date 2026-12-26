@@ -7,6 +7,70 @@ import type {
   VerificationEventSource,
 } from "./types";
 
+/** Default number of ledgers covered by a single shard chunk. */
+const DEFAULT_CHUNK_SIZE = 1_000;
+/** Default number of chunks fetched/decoded concurrently. */
+const DEFAULT_CONCURRENCY = 4;
+
+export interface ShardChunk {
+  id: string;
+  fromLedger: number;
+  toLedger: number;
+  status: "pending" | "leased" | "completed";
+  leaseOwner?: string;
+  leaseExpiresAt?: number;
+}
+
+export interface ShardChunkStore {
+  /** Create pending chunks for the inclusive range, skipping existing ones. */
+  createChunks(
+    chunks: Array<{ id: string; fromLedger: number; toLedger: number }>,
+  ): Promise<void>;
+  /** List chunks that are pending or whose lease has expired. */
+  listLeasableChunks(now: number): Promise<ShardChunk[]>;
+  /** Atomically lease a chunk; returns false when another worker holds it. */
+  leaseChunk(
+    id: string,
+    owner: string,
+    expiresAt: number,
+  ): Promise<boolean>;
+  /** Extend an existing lease; returns false when the lease was lost. */
+  heartbeatChunk(
+    id: string,
+    owner: string,
+    expiresAt: number,
+  ): Promise<boolean>;
+  /** Mark a chunk completed (idempotent). */
+  completeChunk(id: string, owner: string): Promise<void>;
+  /** Return the highest ledger covered by contiguous completed chunks. */
+  getCommitCursor(): Promise<number>;
+  /** Advance the commit cursor to `ledger` if it is contiguous. */
+  advanceCommitCursor(ledger: number): Promise<number>;
+  /** Count chunks whose lease has expired without completion. */
+  countStuckLeases(now: number): Promise<number>;
+}
+
+export interface ShardMetrics {
+  /** Ledgers between the commit cursor and the latest known ledger. */
+  lagLedgers: number;
+  /** Chunks completed during this run. */
+  chunksCompleted: number;
+  /** Chunks processed per second during this run. */
+  chunkThroughput: number;
+  /** Chunks with expired leases observed during this run. */
+  stuckLeases: number;
+}
+
+export interface VerificationShardOptions {
+  chunkStore: ShardChunkStore;
+  chunkSize?: number;
+  concurrency?: number;
+  leaseTtlMs?: number;
+  workerId?: string;
+  now?: () => number;
+}
+=======
+
 function invalidReason(event: FinalizedAttestationEvent): string | null {
   if (!event.eventId || !event.intentId || !event.transactionHash)
     return "MALFORMED_EVENT";
@@ -63,6 +127,7 @@ export class VerificationIndexer {
     private readonly source: VerificationEventSource,
     private readonly backfill?: BackfillAdapter,
     private readonly runLeased: LeaseRunner = unleasedRunner,
+    private readonly shardOptions?: VerificationShardOptions,
   ) {}
 
   /**
@@ -130,6 +195,216 @@ export class VerificationIndexer {
       logError("Verification indexer run failed", error);
       throw error;
     }
+  }
+
+  /**
+   * Sharded catch-up (Issue #1060). Splits the ledger range between the
+   * commit cursor and the latest ledger into chunks, leases them across
+   * workers, fetches/decodes chunks in parallel, and applies events strictly
+   * in ledger order through the commit cursor so downstream state stays
+   * deterministic. Upserts are idempotent on
+   * `(ledger, tx_hash, op_index, event_index)`, so reprocessing a chunk after
+   * a killed worker is safe.
+   */
+  async runSharded(): Promise<{
+    applied: number;
+    quarantined: number;
+    chunksCompleted: number;
+    commitCursor: number;
+    metrics: ShardMetrics;
+  }> {
+    const options = this.shardOptions;
+    if (!options) {
+      throw new Error("Sharded ingestion requires shardOptions");
+    }
+    const {
+      chunkStore,
+      chunkSize = DEFAULT_CHUNK_SIZE,
+      concurrency = DEFAULT_CONCURRENCY,
+      leaseTtlMs = 30_000,
+      workerId = `verification-worker-${process.pid}`,
+      now = () => Date.now(),
+    } = options;
+
+    const startedAt = now();
+    const { latestLedger, oldestLedger } =
+      await this.source.getRetentionWindow();
+    const commitCursor = await chunkStore.getCommitCursor();
+
+    if (commitCursor < oldestLedger) {
+      const gap = {
+        checkpointLedger: commitCursor,
+        oldestLedger,
+        latestLedger,
+        missingLedgers: oldestLedger - commitCursor,
+      };
+      await this.store.recordGapIncident(gap);
+      logError(
+        "Verification indexer GAP_DETECTED: commit cursor predates RPC retention window",
+        gap,
+      );
+      return {
+        applied: 0,
+        quarantined: 0,
+        chunksCompleted: 0,
+        commitCursor,
+        metrics: {
+          lagLedgers: latestLedger - commitCursor,
+          chunksCompleted: 0,
+          chunkThroughput: 0,
+          stuckLeases: await chunkStore.countStuckLeases(now()),
+        },
+      };
+    }
+
+    // Plan chunks for the catch-up window.
+    const planned: Array<{ id: string; fromLedger: number; toLedger: number }> =
+      [];
+    for (
+      let from = commitCursor + 1;
+      from <= latestLedger;
+      from += chunkSize
+    ) {
+      const to = Math.min(from + chunkSize - 1, latestLedger);
+      planned.push({
+        id: `verification:${from}-${to}`,
+        fromLedger: from,
+        toLedger: to,
+      });
+    }
+    if (planned.length > 0) {
+      await chunkStore.createChunks(planned);
+    }
+
+    let applied = 0;
+    let quarantined = 0;
+    let chunksCompleted = 0;
+
+    // Loop until no leasable chunks remain.
+    for (;;) {
+      const leasable = await chunkStore.listLeasableChunks(now());
+      if (leasable.length === 0) break;
+
+      // Lease up to `concurrency` chunks for this worker.
+      const leased: ShardChunk[] = [];
+      for (const chunk of leasable) {
+        if (leased.length >= concurrency) break;
+        const ok = await chunkStore.leaseChunk(
+          chunk.id,
+          workerId,
+          now() + leaseTtlMs,
+        );
+        if (ok) leased.push(chunk);
+      }
+      if (leased.length === 0) break;
+
+      // Fetch and decode in parallel.
+      const decoded = await Promise.all(
+        leased.map(async (chunk) => {
+          const events = await this.fetchChunkEvents(chunk);
+          return { chunk, events };
+        }),
+      );
+
+      // Apply in ledger order. Sort by ledger, then event index for stability.
+      decoded.sort((a, b) => a.chunk.fromLedger - b.chunk.fromLedger);
+      for (const { chunk, events } of decoded) {
+        const ordered = [...events].sort(
+          (a, b) =>
+            a.ledgerSequence - b.ledgerSequence ||
+            a.eventIndex - b.eventIndex,
+        );
+        for (const event of ordered) {
+          const reason = invalidReason(event);
+          if (reason) {
+            await this.store.quarantine(
+              event.eventId || "invalid-event",
+              reason,
+            );
+            quarantined += 1;
+          } else {
+            await this.store.applyFinalized(event);
+            applied += 1;
+          }
+        }
+        const stillHeld = await chunkStore.heartbeatChunk(
+          chunk.id,
+          workerId,
+          now() + leaseTtlMs,
+        );
+        if (!stillHeld) {
+          logError("Verification indexer lost chunk lease", {
+            chunkId: chunk.id,
+          });
+          continue;
+        }
+        await chunkStore.completeChunk(chunk.id, workerId);
+        chunksCompleted += 1;
+      }
+
+      // Advance the commit cursor over contiguous completed chunks.
+      await chunkStore.advanceCommitCursor(latestLedger);
+    }
+
+    const finalCursor = await chunkStore.getCommitCursor();
+    const elapsedSec = Math.max((now() - startedAt) / 1000, 0.001);
+    const metrics: ShardMetrics = {
+      lagLedgers: Math.max(latestLedger - finalCursor, 0),
+      chunksCompleted,
+      chunkThroughput: chunksCompleted / elapsedSec,
+      stuckLeases: await chunkStore.countStuckLeases(now()),
+    };
+    logInfo("Verification indexer sharded run completed", {
+      applied,
+      quarantined,
+      chunksCompleted,
+      commitCursor: finalCursor,
+      ...metrics,
+    });
+    return {
+      applied,
+      quarantined,
+      chunksCompleted,
+      commitCursor: finalCursor,
+      metrics,
+    };
+  }
+
+  /**
+   * Fetch and decode all events for a single chunk. Uses the archival
+   * backfill adapter when configured, otherwise pages through the RPC source.
+   */
+  private async fetchChunkEvents(
+    chunk: ShardChunk,
+  ): Promise<FinalizedAttestationEvent[]> {
+    if (this.backfill) {
+      const { events } = await this.backfill.readRange(
+        chunk.fromLedger,
+        chunk.toLedger,
+      );
+      return events;
+    }
+    const collected: FinalizedAttestationEvent[] = [];
+    let cursor = "";
+    for (;;) {
+      const page = await this.source.read(cursor);
+      for (const event of page.events) {
+        if (
+          event.ledgerSequence >= chunk.fromLedger &&
+          event.ledgerSequence <= chunk.toLedger
+        ) {
+          collected.push(event);
+        }
+      }
+      if (!page.cursor || page.cursor === cursor) break;
+      cursor = page.cursor;
+      const maxLedger = page.events.reduce(
+        (max, e) => Math.max(max, e.ledgerSequence),
+        0,
+      );
+      if (maxLedger >= chunk.toLedger) break;
+    }
+    return collected;
   }
 
   /**
