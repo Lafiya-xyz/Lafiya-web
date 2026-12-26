@@ -111,7 +111,7 @@ test("scan → card: a scanned card URL opens the emergency card", async ({
     await stubScanner(page, `/card/${cardId}`);
     await page.goto("/scan");
 
-    await expect(page.getByText("Emergency Card Verified")).toBeVisible({
+    await expect(page.getByText("Genuine Lafiya card")).toBeVisible({
       timeout: 20_000,
     });
     await page.getByRole("button", { name: "Open Card" }).click();

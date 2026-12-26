@@ -60,6 +60,28 @@ describe("QR Scanner Security & Validation", () => {
     expect(result.displayText).toBe(textPayload);
   });
 
+  it("warns about punycode homoglyph look-alike card URLs and never opens them", () => {
+    // Cyrillic а (U+0430) in place of the Latin "a" in lafiya.net.
+    const homoglyphUrl = "https://lаfiya.net/card/12345678-1234-1234-1234-123456789abc";
+    const result = validateQrPayload(homoglyphUrl, "https://lafiya.net");
+
+    expect(new URL(homoglyphUrl).hostname.startsWith("xn--")).toBe(true);
+    expect(result.isLafiyaCard).toBe(false);
+    expect(result.targetUrl).toBeNull();
+    expect(result.originStatus).toBe("lookalike");
+    expect(result.reason).toBe("Look-alike Lafiya domain");
+  });
+
+  it("classifies unrelated external card-shaped URLs as unknown, not look-alike", () => {
+    const result = validateQrPayload(
+      "https://attacker.com/card/12345678-1234-1234-1234-123456789abc",
+      "https://lafiya.net",
+    );
+
+    expect(result.isLafiyaCard).toBe(false);
+    expect(result.originStatus).toBe("unknown");
+  });
+
   it("rejects internal paths that are not emergency card views", () => {
     const adminUrl = "https://lafiya.app/admin/users";
     const result = validateQrPayload(adminUrl, allowedOrigin);

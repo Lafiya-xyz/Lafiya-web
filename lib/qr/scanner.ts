@@ -10,11 +10,16 @@
  * - Camera stream lifecycle and torch control.
  */
 
+import { classifyCardHost } from "./canonicalOrigins";
+import type { HostClassification } from "./canonicalOrigins";
+
 export interface QrValidationResult {
   isLafiyaCard: boolean;
   targetUrl: string | null;
   displayText: string;
   reason?: string;
+  /** Set when the payload is a URL that is not opened; drives the warning copy. */
+  originStatus?: HostClassification;
 }
 
 /** Allowed path prefixes for valid emergency cards */
@@ -106,13 +111,22 @@ export function validateQrPayload(
     };
   }
 
+  const originStatus = classifyCardHost(parsedUrl.hostname);
+  let reason: string;
+  if (isOriginMatch) {
+    reason = "Lafiya URL but not an emergency card path";
+  } else if (originStatus === "lookalike") {
+    reason = "Look-alike Lafiya domain";
+  } else {
+    reason = "External non-Lafiya QR code";
+  }
+
   return {
     isLafiyaCard: false,
     targetUrl: null,
     displayText: trimmed,
-    reason: isOriginMatch
-      ? "Lafiya URL but not an emergency card path"
-      : "External non-Lafiya QR code",
+    reason,
+    originStatus,
   };
 }
 

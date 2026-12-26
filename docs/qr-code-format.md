@@ -61,6 +61,24 @@ Each transform is applied individually, and once combined, to every URL format. 
 
 **Evidence.** With the current parameters (ECC `Q`, 400 px, 4-module margin), all cases above decode successfully for both URL formats. This is well within headroom: Q-level error correction tolerates ~25% codeword damage, and the transforms above are calibrated to be a meaningful stress test without exceeding what a real laminated card in normal use would suffer. If a future change to these parameters, the URL scheme, or the capability token length causes this suite to fail, that is a signal the change risks real-world scan failures and needs re-tuning before shipping — see the "Generation options" trade-offs above for the floor on each parameter.
 
+## Verifying the card's origin (Issue #1033)
+
+Genuine cards point at one of the canonical hosts listed in
+[`public/.well-known/lafiya-origins.json`](../public/.well-known/lafiya-origins.json)
+(source of truth: `CANONICAL_CARD_HOSTS` in
+[`lib/qr/canonicalOrigins.ts`](../lib/qr/canonicalOrigins.ts)).
+
+- The in-app scanner ([`lib/qr/scanner.ts`](../lib/qr/scanner.ts)) only opens
+  a card URL on the page's own origin. It shows "Genuine Lafiya card" for
+  those. Any other URL is not opened. If the host is a look-alike (punycode
+  homoglyph, brand token, or near miss of a canonical host), the scanner
+  warns "Possible fake Lafiya card".
+- A daily certificate-transparency check looks for look-alike registrations.
+  See [`docs/operations/ct-lookalike-triage.md`](operations/ct-lookalike-triage.md).
+
+The origins file is not signed yet. Until it is, treat it as a list, not as
+proof of authenticity.
+
 ## Relationship to the offline-first emergency page
 
 The QR encodes a URL, not a data snapshot. The emergency page at that URL:

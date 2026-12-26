@@ -1,0 +1,31 @@
+name: CT look-alike domain monitor
+
+# Daily check of certificate transparency logs (via crt.sh) for look-alike
+# registrations of the Lafiya domains (homoglyphs, typos, brand token).
+# Findings fail the run and post to SECURITY_ALERT_WEBHOOK_URL when set.
+# Runbook: docs/operations/ct-lookalike-triage.md
+on:
+  schedule:
+    - cron: "30 5 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ct-lookalike-monitor
+  cancel-in-progress: false
+
+jobs:
+  monitor:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+      - name: Query CT logs for look-alike registrations
+        env:
+          SECURITY_ALERT_WEBHOOK_URL: ${{ secrets.SECURITY_ALERT_WEBHOOK_URL }}
+        run: node scripts/ct-lookalike-monitor.ts

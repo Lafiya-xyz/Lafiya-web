@@ -1,0 +1,5 @@
+{
+  "$comment": "Canonical Lafiya card origins. Keep canonicalHosts in sync with CANONICAL_CARD_HOSTS in lib/qr/canonicalOrigins.ts (enforced by tests/qr/canonicalOrigins.test.ts). Not yet signed.",
+  "version": 1,
+  "canonicalHosts": ["lafiya.net", "www.lafiya.net", "app.lafiya.net"]
+}

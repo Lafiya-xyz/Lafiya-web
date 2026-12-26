@@ -404,11 +404,11 @@ export function ScannerView() {
                   />
                 </svg>
                 <h2 id="scan-result-title" className="text-lg font-semibold text-white">
-                  Emergency Card Verified
+                  Genuine Lafiya card
                 </h2>
               </div>
               <p className="text-sm text-zinc-300 mb-4">
-                A valid emergency card URL was detected.
+                This QR code points to the official Lafiya website.
               </p>
               <div className="bg-zinc-950 p-3 rounded-lg font-mono text-xs text-zinc-400 break-all mb-4">
                 {detectedResult.targetUrl}
@@ -579,12 +579,20 @@ export function ScannerView() {
                   <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 9v2m0 4h.01m-6.938 4h13.856c1.54 0 2.502-1.667 1.732-3L13.732 4c-.77-1.333-2.694-1.333-3.464 0L3.34 16c-.77 1.333.192 3 1.732 3z" />
                 </svg>
                 <h2 id="scan-result-title" className="text-lg font-semibold text-white">
-                  Non-Lafiya QR Content
+                  {detectedResult.originStatus === "lookalike"
+                    ? "Possible fake Lafiya card"
+                    : "Not a Lafiya card"}
                 </h2>
               </div>
-              <p className="text-xs text-zinc-400 mb-3">
-                For security reasons, non-Lafiya links are never opened automatically to prevent phishing and unauthorized redirection.
-              </p>
+              {detectedResult.originStatus === "lookalike" ? (
+                <p className="text-xs text-zinc-300 mb-3">
+                  This QR code points to a website that looks like Lafiya but is not an official Lafiya address. Do not trust the allergy or blood group details on it. Check the patient another way.
+                </p>
+              ) : (
+                <p className="text-xs text-zinc-400 mb-3">
+                  This QR code does not point to an official Lafiya card. It was not opened, to keep you safe from phishing.
+                </p>
+              )}
               <div className="bg-zinc-950 p-3 rounded-lg font-mono text-xs text-zinc-300 break-all max-h-32 overflow-y-auto mb-4 border border-zinc-800">
                 {detectedResult.displayText}
               </div>
