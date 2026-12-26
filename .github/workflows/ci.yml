@@ -32,6 +32,11 @@ jobs:
           restore-keys: |
             turbo-${{ runner.os }}-
 
+      - name: Verify lockfile matches package.json
+        run: |
+          npm install --package-lock-only --ignore-scripts
+          git diff --exit-code -- package-lock.json
+
       - run: npm run turbo:lint
 
       - run: npm run schedules:check
