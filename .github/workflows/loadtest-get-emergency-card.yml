@@ -6,7 +6,7 @@ name: Load Test — get_emergency_card
 #
 # The workflow:
 #   1. Starts a local Supabase instance (matching the integration-test pattern).
-#   2. Seeds 500 load-test profiles via seed_loadtest.sql.
+#   2. Seeds 1M synthetic load-test profiles via scripts/synth/generate.mjs.
 #   3. Builds and starts the Next.js production server.
 #   4. Runs k6 with two scenarios (cache-hit + cache-miss).
 #   5. Fails the job if any k6 threshold is breached (SLO regression).
@@ -72,7 +72,12 @@ jobs:
             # Fallback: default local Supabase DB URL
             DB_URL="postgresql://postgres:postgres@127.0.0.1:54322/postgres"
           fi
-          psql "$DB_URL" -f supabase/seed_loadtest.sql
+          # 1M-row synthetic set generated from privacy-safe aggregates (issue #1051).
+          # Never copy production rows into staging or load tests.
+          node scripts/synth/generate.mjs \
+            --aggregates tests/fixtures/synth/aggregates.json \
+            --rows 1000000 --format sql --seed 1 --out loadtest/synth-seed.sql
+          psql "$DB_URL" -f loadtest/synth-seed.sql
 
       - name: Verify seed data
         run: |
