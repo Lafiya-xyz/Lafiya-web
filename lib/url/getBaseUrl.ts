@@ -1,36 +1,36 @@
 import { headers } from "next/headers";
 
 import { logWarn } from "@/lib/logging/logger";
-import { effectivePublicOrigins } from "@/lib/url/public-origins";
+
+import { resolvePublicOrigins } from "./public-origins";
 
 /**
  * Returns the canonical origin for absolute URLs (card links, QR codes, wallet
- * passes, email links).
- *
- * Issue #1027: the origin comes from the configured `PUBLIC_ORIGINS` allowlist,
- * never from request headers directly. A forwarded or Host header may select
- * one of the allowlisted origins (e.g. preview vs. production) but any other
- * host falls back to the primary origin and is logged as `host_header_rejected`.
+ * passes, emails). The origin is always one of the configured `PUBLIC_ORIGINS`
+ * (issue #1027). Request headers only select among those origins by host;
+ * they never introduce a new one. Unknown hosts fall back to the primary
+ * origin and emit a `host_header_rejected` event.
  */
 export async function getBaseUrl(): Promise<string> {
-  const origins = effectivePublicOrigins(process.env);
-  const primary = origins[0];
-
+  const origins = resolvePublicOrigins(process.env);
   const headersList = await headers();
-  // A forwarded-host chain ("a, b") is compared by its first entry only.
-  const requestedHost = (headersList.get("x-forwarded-host") ?? headersList.get("host"))
-    ?.split(",")[0]
-    ?.trim();
-  if (!requestedHost) return primary;
+  const requestedHost = (
+    headersList.get("x-forwarded-host") ?? headersList.get("host") ?? ""
+  )
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
 
-  const match = origins.find(
-    (origin) => new URL(origin).host === requestedHost.toLowerCase(),
+  const matched = origins.find(
+    (origin) => new URL(origin).host.toLowerCase() === requestedHost,
   );
-  if (match) return match;
+  if (matched) return matched;
 
-  logWarn("host_header_rejected", {
-    host: requestedHost.slice(0, 253),
-    fallback: primary,
-  });
-  return primary;
+  if (requestedHost) {
+    logWarn("host_header_rejected", {
+      event: "host_header_rejected",
+      requestedHost: requestedHost.slice(0, 253),
+    });
+  }
+  return origins[0];
 }

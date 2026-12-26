@@ -202,6 +202,16 @@ function wrap(
   });
 }
 
+const list = (v: string[] | null) =>
+  v && v.length > 0 ? v.join(", ") : "None recorded";
+
+/**
+ * Issue #1043: a null special-category list was withheld, not empty, so it
+ * must never print as "None recorded".
+ */
+const specialList = (v: string[] | null) =>
+  v === null ? "Not included on this copy" : list(v);
+
 type Block =
   | {
       tag: "H1" | "H2" | "P";
@@ -301,6 +311,36 @@ export function cardBlocks(
     identityBlock(vm, STANDARD_SIZES),
     ...viewModelFieldBlocks(vm, STANDARD_SIZES),
   ];
+  const field = (label: string, value: string, boxed = false) =>
+    blocks.push(
+      { tag: "H2", text: label, size: 10, gray: true },
+      { tag: "P", text: value, size: 13, boxed },
+    );
+  field("Allergies", list(card.allergies), true);
+  field("Current medications", specialList(card.medications), true);
+  field(
+    "Chronic conditions / implants",
+    specialList(card.chronic_conditions),
+    true,
+  );
+  field("Blood group", card.blood_group ?? "Withheld", true);
+  field("Genotype", card.genotype ?? "Withheld", true);
+  if (card.emergency_contacts && card.emergency_contacts.length > 0) {
+    blocks.push({
+      tag: "H2",
+      text: "Emergency contacts",
+      size: 10,
+      gray: true,
+    });
+    for (const c of card.emergency_contacts) {
+      blocks.push({
+        tag: "P",
+        text: `${c.name} (${c.relationship}): ${c.phone}`,
+        size: 12,
+      });
+    }
+  }
+  field("Language spoken", card.language ?? "Not specified");
   blocks.push({
     tag: "Figure",
     alt: `QR code that opens this emergency card at ${cardUrl}`,
@@ -354,6 +394,39 @@ export function largePrintBlocks(card: PrintableCard): Block[] {
       gray: true,
     },
   ];
+  const field = (label: string, value: string) =>
+    blocks.push(
+      { tag: "H2", text: label, size: 18, gray: true },
+      { tag: "P", text: value, size: 22 },
+    );
+  field("Allergies", list(card.allergies));
+  field("Current medications", specialList(card.medications));
+  field("Chronic conditions / implants", specialList(card.chronic_conditions));
+  field("Blood group", card.blood_group ?? "Withheld");
+  field("Genotype", card.genotype ?? "Withheld");
+  if (card.emergency_contacts && card.emergency_contacts.length > 0) {
+    blocks.push({
+      tag: "H2",
+      text: "Emergency contacts",
+      size: 18,
+      gray: true,
+    });
+    for (const c of card.emergency_contacts) {
+      blocks.push({
+        tag: "P",
+        text: `${c.name} (${c.relationship}): ${c.phone}`,
+        size: 20,
+      });
+    }
+  }
+  field("Language spoken", card.language ?? "Not specified");
+  blocks.push({
+    tag: "P",
+    text: "Not a medical device. Not a substitute for professional medical judgment.",
+    size: 18,
+    gray: true,
+  });
+  return blocks;
 }
 
 function pinBlocks(cardPin: string): Block[] {

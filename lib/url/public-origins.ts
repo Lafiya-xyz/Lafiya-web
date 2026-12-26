@@ -1,91 +1,90 @@
 /**
- * Canonical origin allowlist (issue #1027).
+ * Canonical origin allowlist for absolute URL generation (issue #1027).
  *
- * Absolute URLs (card links, QR codes, wallet passes, email links) may only
- * point at origins listed here. Request headers can choose between these
- * origins (production vs. preview) but can never introduce a new one, so a
- * spoofed `X-Forwarded-Host` / `Host` cannot redirect a capability link.
+ * Card links, QR codes, wallet passes and email links must only ever point at
+ * an origin configured by the operator. Request headers (Host,
+ * X-Forwarded-Host) may select between configured origins but can never
+ * introduce a new one, which closes the Host-header poisoning path.
  *
- * Pure module: no `server-only`, no I/O, so `proxy.ts`, `getBaseUrl()` and
- * `lib/runtime-config.ts` can all share one parser.
+ * Pure module (no server-only import, no I/O) so it can run in the proxy, in
+ * startup validation and in unit tests.
  */
 
-/** Origins used outside production when nothing is configured (local dev, tests). */
-export const LOCAL_DEV_PUBLIC_ORIGINS: readonly string[] = [
-  "http://localhost:3000",
-  "http://127.0.0.1:3000",
-];
+/** Used outside production when no origin is configured. */
+export const DEV_DEFAULT_PUBLIC_ORIGIN = "http://localhost:3000";
 
-/** Deployments that must run with a configured, https-only allowlist. */
-export function isProductionDeployment(env: NodeJS.ProcessEnv): boolean {
-  const deployment = env.LAFIYA_DEPLOYMENT_ENV;
-  return deployment === "production" || deployment === "mainnet";
-}
-
-/**
- * Thrown for malformed allowlist entries. Messages name the variable but never
- * echo the value, so they are safe for startup logs.
- */
-export class PublicOriginsError extends Error {}
-
-function toOrigin(raw: string, source: string): string {
-  let url: URL;
-  try {
-    url = new URL(raw.trim());
-  } catch {
-    throw new PublicOriginsError(`${source} entry is not a valid URL`);
-  }
-  if (url.protocol !== "https:" && url.protocol !== "http:") {
-    throw new PublicOriginsError(`${source} entries must be http(s) URLs`);
-  }
-  if (
-    (url.pathname !== "/" && url.pathname !== "") ||
-    url.search ||
-    url.hash ||
-    url.username ||
-    url.password
-  ) {
-    throw new PublicOriginsError(
-      `${source} entries must be bare origins (scheme://host[:port])`,
-    );
-  }
-  return url.origin;
-}
-
-function unique(values: readonly string[]): string[] {
-  return [...new Set(values)];
-}
-
-/**
- * Returns the configured canonical origins, primary first. Empty when nothing
- * is configured (callers decide whether that is acceptable).
- *
- * On Vercel previews the list is derived from `VERCEL_URL` and
- * `VERCEL_BRANCH_URL` only; `PUBLIC_ORIGINS` is ignored there.
- */
-export function resolvePublicOrigins(env: NodeJS.ProcessEnv): string[] {
-  if (env.VERCEL_ENV === "preview") {
-    return unique(
-      [env.VERCEL_URL, env.VERCEL_BRANCH_URL]
-        .map((host) => host?.trim())
-        .filter((host): host is string => Boolean(host))
-        .map((host) => toOrigin(`https://${host}`, "VERCEL_URL")),
-    );
-  }
-
-  const raw = env.PUBLIC_ORIGINS;
-  if (!raw || raw.trim() === "") return [];
-  return unique(
-    raw
-      .split(",")
-      .map((entry) => entry.trim())
-      .filter((entry) => entry !== "")
-      .map((entry) => toOrigin(entry, "PUBLIC_ORIGINS")),
+function isLoopbackHostname(hostname: string): boolean {
+  return (
+    hostname === "localhost" ||
+    hostname === "127.0.0.1" ||
+    hostname === "[::1]"
   );
 }
 
-/** Configured origins, or the local-dev defaults when none are configured. */
-export function effectivePublicOrigins(env: NodeJS.ProcessEnv): string[] {
-  const configured = resolvePublicOrigins(env);
-  return configured.length > 0 ? configured : [...LOCAL_DEV_PUBLIC_ORIGINS];
+/**
+ * Parses a comma-separated `PUBLIC_ORIGINS` value into normalised origins.
+ * Each entry must be a bare origin (scheme + host[:port]). Plain http is only
+ * accepted for loopback hosts. Throws a value-free error naming the problem.
+ */
+export function parsePublicOrigins(raw: string): string[] {
+  const origins: string[] = [];
+  for (const entry of raw.split(",")) {
+    const candidate = entry.trim();
+    if (!candidate) continue;
+
+    let url: URL;
+    try {
+      url = new URL(candidate);
+    } catch {
+      throw new Error("PUBLIC_ORIGINS entries must be absolute URLs");
+    }
+    if (url.protocol !== "https:" && url.protocol !== "http:") {
+      throw new Error("PUBLIC_ORIGINS entries must use http(s)");
+    }
+    if (url.protocol === "http:" && !isLoopbackHostname(url.hostname)) {
+      throw new Error("PUBLIC_ORIGINS entries must use https outside localhost");
+    }
+    const isBareOrigin =
+      !url.username &&
+      !url.password &&
+      url.pathname === "/" &&
+      !url.search &&
+      !url.hash;
+    if (!isBareOrigin) {
+      throw new Error(
+        "PUBLIC_ORIGINS entries must be bare origins (no path, query or credentials)",
+      );
+    }
+    if (!origins.includes(url.origin)) origins.push(url.origin);
+  }
+  if (origins.length === 0) {
+    throw new Error("PUBLIC_ORIGINS must list at least one origin");
+  }
+  return origins;
+}
+
+/**
+ * Resolves the allowlist for this process, in order:
+ *   1. Explicit `PUBLIC_ORIGINS` (first entry is the primary origin).
+ *   2. On Vercel previews only, derived from `VERCEL_BRANCH_URL` and
+ *      `VERCEL_URL` (hostnames without scheme; always https).
+ *   3. Outside production, `DEV_DEFAULT_PUBLIC_ORIGIN`.
+ *
+ * Production without `PUBLIC_ORIGINS` is rejected at startup by
+ * `getRuntimeConfig()`, so this never silently derives a production origin.
+ */
+export function resolvePublicOrigins(env: NodeJS.ProcessEnv): string[] {
+  if (env.PUBLIC_ORIGINS?.trim()) {
+    return parsePublicOrigins(env.PUBLIC_ORIGINS);
+  }
+  if (env.VERCEL_ENV === "preview") {
+    const derived: string[] = [];
+    for (const host of [env.VERCEL_BRANCH_URL, env.VERCEL_URL]) {
+      if (!host?.trim()) continue;
+      const origin = `https://${host.trim()}`;
+      if (!derived.includes(origin)) derived.push(origin);
+    }
+    if (derived.length > 0) return derived;
+  }
+  return [DEV_DEFAULT_PUBLIC_ORIGIN];
 }

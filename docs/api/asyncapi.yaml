@@ -137,6 +137,20 @@ channels:
       kafka:
         topic: carebridge.payouts.completed
 
+  subject.erasure_requested:
+    address: carebridge.subjects.erasure_requested
+    title: Subject Erasure Requested
+    description: |
+      Emitted once per partner that received a subject's data when the subject
+      deletes their account (issue #1046). Carries only the pairwise subject id
+      for that partner. Partners acknowledge erasure within 30 days.
+    messages:
+      SubjectErasureRequested:
+        $ref: '#/components/messages/SubjectErasureRequested'
+    bindings:
+      kafka:
+        topic: carebridge.subjects.erasure_requested
+
 operations:
   onAppointmentCreated:
     action: send
@@ -207,6 +221,14 @@ operations:
     channel:
       $ref: '#/channels/payout.completed'
     summary: Publish payout.completed to the outbox.
+    traits:
+      - $ref: '#/components/operationTraits/outboxProducer'
+
+  onSubjectErasureRequested:
+    action: send
+    channel:
+      $ref: '#/channels/subject.erasure_requested'
+    summary: Publish subject.erasure_requested to the outbox.
     traits:
       - $ref: '#/components/operationTraits/outboxProducer'
 
@@ -313,6 +335,16 @@ components:
       payload:
         $ref: '#/components/schemas/PayoutCompletedPayload'
 
+    SubjectErasureRequested:
+      name: SubjectErasureRequested
+      title: Subject Erasure Requested
+      summary: A subject deleted their account; a partner that held their data must erase it.
+      contentType: application/json
+      traits:
+        - $ref: '#/components/messageTraits/eventEnvelope'
+      payload:
+        $ref: '#/components/schemas/SubjectErasureRequestedPayload'
+
   messageTraits:
     eventEnvelope:
       headers:
@@ -342,6 +374,38 @@ components:
           - time
 
   schemas:
+    SubjectErasureRequestedPayload:
+      type: object
+      description: Payload for subject.erasure_requested (schema_version 1).
+      properties:
+        schema_version:
+          type: integer
+          const: 1
+          x-phi-classification: none
+        partner_id:
+          type: string
+          maxLength: 128
+          x-phi-classification: identifier
+        subject_ref:
+          type: string
+          pattern: '^[0-9a-f]{64}$'
+          description: Pairwise subject id for the receiving partner (keyed HMAC, never the raw user id).
+          x-phi-classification: identifier
+        notice_id:
+          type: string
+          format: uuid
+          x-phi-classification: identifier
+        requested_at:
+          type: string
+          format: date-time
+          x-phi-classification: none
+      required:
+        - schema_version
+        - partner_id
+        - subject_ref
+        - notice_id
+        - requested_at
+
     EventEnvelope:
       type: object
       description: Common envelope shared by all domain events.

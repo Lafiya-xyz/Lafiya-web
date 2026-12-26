@@ -23,6 +23,7 @@ Absolute URLs (card links, QR codes, wallet passes, email links) are built only 
 | Variable | Required | Exposure | Classification | Validation rule |
 |---|---|---|---|---|
 | `ACCOUNT_LINKAGE_HMAC_SECRET` | Optional | server | secret | `z.preprocess((value) =>typeof value === "string" && value.trim() === "" ? undefined : value,z.string().min(32).optional(),)` |
+| `PARTNER_SUBJECT_ID_SECRET` | Optional | server | secret | `z.preprocess((value) =>typeof value === "string" && value.trim() === "" ? undefined : value,z.string().min(32).optional(),)` |
 | `ATTESTATION_APPROVED_WASM_HASHES` | Optional | server | public | `optionalString` |
 | `ATTESTATION_CACHE_TTL_SECONDS` | Optional | server | public | `z.coerce.number().int().positive().max(3600).optional()` |
 | `ATTESTATION_CONTRACT_ID` | Optional | server | public | `optionalString` |
@@ -162,6 +163,19 @@ All-or-nothing group: set `PAYOUT_INDEXER_ENABLED=true` only when every variable
 | `PAYOUT_INDEXER_CRON_SECRET_PREVIOUS` | Optional during rotation | **No — secret** | Previous bearer token accepted alongside the current token during a rotation. If set, it must be at least 32 characters. | _(old token during rotation)_ |
 
 ---
+
+## Canonical public origins (issue #1027 — required in production)
+
+`PUBLIC_ORIGINS` is a comma-separated allowlist of the origins Lafiya may put in absolute URLs: card links, QR codes, wallet passes and email links. The first entry is the primary origin.
+
+- **Production (`production` / `mainnet`):** required. Startup fails with `PUBLIC_ORIGINS_REQUIRED` if it is missing, and `PUBLIC_ORIGINS_INVALID` if an entry is not a bare `https://` origin.
+- **Request headers never add an origin.** `X-Forwarded-Host` / `Host` can only select an entry that is already listed. Any other host falls back to the primary origin and logs `host_header_rejected`. In production, `proxy.ts` answers requests with a foreign `Host` with `421 Misdirected Request`.
+- **Vercel previews:** when `PUBLIC_ORIGINS` is unset, the allowlist is derived from `VERCEL_BRANCH_URL` and `VERCEL_URL` only.
+- **Other environments:** defaults to `http://localhost:3000`.
+
+```bash
+PUBLIC_ORIGINS=https://lafiya.xyz,https://staging.lafiya.xyz
+```
 
 ## Client IP resolution / rate-limit garbage collection (optional)
 

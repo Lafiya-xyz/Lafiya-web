@@ -32,6 +32,15 @@ const FIXTURES: Record<string, Record<number, Record<string, unknown>>> = {
       revision_id: VALID_UUID,
     },
   },
+  "partner_api_key:key_revoked": {
+    1: {
+      schema_version: 1,
+      key_id: VALID_UUID,
+      partner_id: "partner-1",
+      key_prefix: "abc123def456",
+      reason: "leaked_report",
+    },
+  },
 };
 
 // ─── Registry completeness ───────────────────────────────────────────────────

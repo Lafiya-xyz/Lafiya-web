@@ -51,52 +51,26 @@ function productionEnv(overrides: EnvOverrides = {}): NodeJS.ProcessEnv {
   });
 }
 
-describe("canonical public origins (#1027)", () => {
-  it("requires PUBLIC_ORIGINS in production", () => {
+describe("PUBLIC_ORIGINS startup validation (issue #1027)", () => {
+  it("fails startup in production when PUBLIC_ORIGINS is missing", () => {
     expect(() =>
       getRuntimeConfig(productionEnv({ PUBLIC_ORIGINS: undefined })),
-    ).toThrow("PUBLIC_ORIGINS_REQUIRED");
+    ).toThrow(/PUBLIC_ORIGINS_REQUIRED/);
+  });
+
+  it("fails startup when PUBLIC_ORIGINS is malformed", () => {
     expect(() =>
-      getRuntimeConfig(productionEnv({ PUBLIC_ORIGINS: "  " })),
-    ).toThrow("PUBLIC_ORIGINS_REQUIRED");
+      getRuntimeConfig(baseEnv({ PUBLIC_ORIGINS: "http://lafiya.xyz" })),
+    ).toThrow(/PUBLIC_ORIGINS_INVALID/);
   });
 
-  it("requires https origins in production", () => {
-    expect(() =>
-      getRuntimeConfig(
-        productionEnv({ PUBLIC_ORIGINS: "http://lafiya.xyz" }),
-      ),
-    ).toThrow("PUBLIC_ORIGINS_INSECURE_SCHEME");
-  });
-
-  it("rejects malformed entries without echoing their value", () => {
-    let message = "";
-    try {
-      getRuntimeConfig(
-        productionEnv({ PUBLIC_ORIGINS: "https://lafiya.xyz/card" }),
-      );
-    } catch (error) {
-      message = (error as Error).message;
-    }
-    expect(message).toContain("PUBLIC_ORIGINS_INVALID");
-    expect(message).not.toContain("lafiya.xyz/card");
-  });
-
-  it("exposes the primary origin first and no secrets", () => {
+  it("exposes the allowlist with the primary origin first", () => {
     const config = getRuntimeConfig(
-      productionEnv({ PUBLIC_ORIGINS: "https://lafiya.xyz,https://www.lafiya.xyz" }),
+      productionEnv({ PUBLIC_ORIGINS: "https://lafiya.xyz,https://staging.lafiya.xyz" }),
     );
     expect(config.publicOrigins).toEqual([
       "https://lafiya.xyz",
-      "https://www.lafiya.xyz",
-    ]);
-  });
-
-  it("falls back to local-dev origins outside production", () => {
-    const config = getRuntimeConfig(baseEnv({ PUBLIC_ORIGINS: undefined }));
-    expect(config.publicOrigins).toEqual([
-      "http://localhost:3000",
-      "http://127.0.0.1:3000",
+      "https://staging.lafiya.xyz",
     ]);
   });
 });

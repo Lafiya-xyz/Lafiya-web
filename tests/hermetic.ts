@@ -15,13 +15,49 @@
  */
 import { afterEach, beforeEach, vi } from "vitest";
 
+// Vitest 5 hoists `vi.mock` calls to the top of the file and forbids calling
+// them from inside hooks or loops. The factories below are therefore created
+// with `vi.hoisted` and registered as top-level `vi.mock` calls.
+const networkMocks = vi.hoisted(() => {
+  const modules = ["node:http", "node:https", "node:dns", "undici"] as const;
+  const makeError = (what: string): Error =>
+    new Error(
+      `[hermetic] Unmocked network call blocked: ${what}.\n` +
+        "Unit tests must not touch the network. Mock the module that performs " +
+        "the request (e.g. `vi.mock(\"@/lib/...\")`) or stub `fetch` with " +
+        "`vi.stubGlobal(\"fetch\", vi.fn())`. If this file genuinely needs the " +
+        "network, add `// @hermetic-network off` at the top of the file.",
+    );
+  const factories = Object.fromEntries(
+    modules.map((id) => [
+      id,
+      () => {
+        const fail = (name: string) => () => {
+          throw makeError(`${id} ${name}()`);
+        };
+        return new Proxy(
+          {},
+          {
+            get: (_target, prop) =>
+              typeof prop === "string" ? fail(prop) : undefined,
+          },
+        );
+      },
+    ]),
+  ) as Record<(typeof modules)[number], () => unknown>;
+  return { modules, factories };
+});
+
+vi.mock("node:http", networkMocks.factories["node:http"]);
+vi.mock("node:https", networkMocks.factories["node:https"]);
+vi.mock("node:dns", networkMocks.factories["node:dns"]);
+vi.mock("undici", networkMocks.factories["undici"]);
+
 /** Fixed instant used when time is frozen. */
 export const FROZEN_NOW = new Date("2026-01-01T00:00:00.000Z");
 
 /** Seed used for the deterministic `Math.random` replacement. */
 export const RANDOM_SEED = 0x5eed;
-
-const NETWORK_MODULES = ["node:http", "node:https", "node:dns", "undici"];
 
 function networkError(what: string): Error {
   return new Error(
@@ -56,28 +92,6 @@ function blockNetwork(): void {
     return Promise.reject(networkError(`fetch(${target})`));
   };
   vi.stubGlobal("fetch", blockedFetch);
-
-  // `vi.mock` is hoisted, so it must be called at module scope (below) rather
-  // than from inside this hook; the mocks themselves are inert until a test
-  // file imports the module, which is exactly the behaviour we want.
-}
-
-// Hoisted by Vitest: any test file that imports node:http(s)/dns/undici gets
-// a module whose every export throws the hermetic error instead of dialling
-// out. Files that mock these modules themselves keep their own mock.
-for (const id of NETWORK_MODULES) {
-  vi.mock(id, () => {
-    const fail = (name: string) => () => {
-      throw networkError(`${id} ${name}()`);
-    };
-    return new Proxy(
-      {},
-      {
-        get: (_target, prop) =>
-          typeof prop === "string" ? fail(prop) : undefined,
-      },
-    );
-  });
 }
 
 function seedRandom(): void {
@@ -85,7 +99,10 @@ function seedRandom(): void {
 }
 
 function freezeTime(): void {
-  vi.useFakeTimers({ now: FROZEN_NOW, shouldAdvanceTime: false });
+  // `shouldAdvanceTime` keeps the clock ticking in real time so
+  // `@testing-library/user-event` (which awaits real timers) does not hang
+  // against a frozen clock.
+  vi.useFakeTimers({ now: FROZEN_NOW, shouldAdvanceTime: true });
 }
 
 beforeEach(() => {
@@ -98,8 +115,4 @@ afterEach(() => {
   vi.useRealTimers();
   vi.restoreAllMocks();
   vi.unstubAllGlobals();
-  vi.doUnmock("node:http");
-  vi.doUnmock("node:https");
-  vi.doUnmock("node:dns");
-  vi.doUnmock("undici");
 });

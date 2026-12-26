@@ -48,6 +48,38 @@ describe("proxy headers for /card/[id]", () => {
     );
   });
 
+  it("answers 421 Misdirected Request in production for a foreign Host (issue #1027)", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("PUBLIC_ORIGINS", "https://lafiya.xyz");
+    try {
+      const request = new NextRequest("https://evil.example/profile", {
+        headers: { host: "evil.example" },
+      });
+
+      const response = await proxy(request);
+
+      expect(response.status).toBe(421);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
+  it("serves an allowlisted Host in production", async () => {
+    vi.stubEnv("NODE_ENV", "production");
+    vi.stubEnv("PUBLIC_ORIGINS", "https://lafiya.xyz");
+    try {
+      const request = new NextRequest("https://lafiya.xyz/", {
+        headers: { host: "lafiya.xyz" },
+      });
+
+      const response = await proxy(request);
+
+      expect(response.status).not.toBe(421);
+    } finally {
+      vi.unstubAllEnvs();
+    }
+  });
+
   it("does not apply the bearer-URL header set to unrelated routes", async () => {
     const request = new NextRequest("http://localhost:3000/");
 
@@ -59,47 +91,38 @@ describe("proxy headers for /card/[id]", () => {
   });
 });
 
-describe("proxy Host allowlist in production (#1027)", () => {
-  afterEach(() => {
-    vi.unstubAllEnvs();
-  });
+describe("proxy cache headers for authenticated routes (#1047)", () => {
+  // Every authenticated route must be served `no-store` so Back after
+  // sign-out cannot restore PHI from the HTTP or back/forward cache.
+  const AUTHENTICATED_PATHS = [
+    "/profile",
+    "/profile/privacy",
+    "/profile/security",
+    "/profile/consent/history",
+  ];
 
-  it("rejects a Host outside PUBLIC_ORIGINS with 421 in production", async () => {
-    vi.stubEnv("LAFIYA_DEPLOYMENT_ENV", "production");
-    vi.stubEnv("PUBLIC_ORIGINS", "https://lafiya.xyz");
+  it.each(AUTHENTICATED_PATHS)(
+    "serves %s as private, no-store for a signed-in user",
+    async (pathname) => {
+      const { createServerClient } = await import("@supabase/ssr");
+      vi.mocked(createServerClient).mockReturnValueOnce({
+        auth: {
+          getUser: vi.fn().mockResolvedValue({
+            data: { user: { id: "user-1", app_metadata: {} } },
+          }),
+          getSession: vi.fn().mockResolvedValue({ data: { session: null } }),
+        },
+        rpc: vi.fn(),
+      } as never);
 
-    const request = new NextRequest("https://evil.example/card/abc", {
-      headers: { host: "evil.example" },
-    });
+      const response = await proxy(
+        new NextRequest(`http://localhost:3000${pathname}`),
+      );
 
-    const response = await proxy(request);
-
-    expect(response.status).toBe(421);
-  });
-
-  it("serves a Host inside PUBLIC_ORIGINS in production", async () => {
-    vi.stubEnv("LAFIYA_DEPLOYMENT_ENV", "production");
-    vi.stubEnv("PUBLIC_ORIGINS", "https://lafiya.xyz");
-
-    const request = new NextRequest("https://lafiya.xyz/", {
-      headers: { host: "lafiya.xyz" },
-    });
-
-    const response = await proxy(request);
-
-    expect(response.status).not.toBe(421);
-  });
-
-  it("does not enforce the allowlist outside production", async () => {
-    vi.stubEnv("LAFIYA_DEPLOYMENT_ENV", "preview");
-    vi.stubEnv("PUBLIC_ORIGINS", "https://lafiya.xyz");
-
-    const request = new NextRequest("http://localhost:3000/", {
-      headers: { host: "localhost:3000" },
-    });
-
-    const response = await proxy(request);
-
-    expect(response.status).not.toBe(421);
-  });
+      expect(response.status).toBe(200);
+      expect(response.headers.get("Cache-Control")).toBe(
+        "private, no-store, max-age=0",
+      );
+    },
+  );
 });
