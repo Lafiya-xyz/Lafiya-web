@@ -16,6 +16,7 @@
     "build": "npm run build:sw && next build",
     "build:sw": "node scripts/build-sw.mjs",
     "check:client-bundles": "node scripts/check-client-bundles.js",
+    "check:imports": "node scripts/check-import-resolution.mjs",
     "sw:manifest": "node scripts/generate-sw-manifest.mjs",
     "postbuild": "npm run check:client-bundles && npm run sw:manifest",
     "start": "next start",

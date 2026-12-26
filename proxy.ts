@@ -17,6 +17,14 @@ import { setReturnTargetCookie } from "@/lib/url/return-target";
 const PROTECTED_PREFIXES = ["/profile"];
 const AUTH_ONLY_PATHS = ["/signin", "/signup"];
 
+// Issue #1147: shared with app/api/csp-report and app/api/e so the CSP
+// reporting endpoint and the analytics beacon stay in sync with the proxy.
+const CSP_REPORT_PATH = "/api/csp-report";
+const CSP_REPORT_ENDPOINT_NAME = "csp-endpoint";
+const ANALYTICS_PATH = "/api/e";
+
+const sessionTouchThrottle = createSessionTouchThrottle();
+
 // Roles are stored in app_metadata, which can only be written by the service
 // role. Never trust user_metadata here — it is user-writable.
 const ADMIN_ROLES = ["operator", "reviewer", "finance"] as const;
