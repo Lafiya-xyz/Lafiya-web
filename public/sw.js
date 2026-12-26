@@ -77,6 +77,48 @@ const WORKER_PATH = "/sw.js";
 // remove them without touching unrelated origin storage.
 const CACHE_PREFIX = "lafiya-";
 
+// Build manifest that lists the shell assets for the current build. Fetched
+// with `cache: "no-store"` during install so a stale manifest can never be
+// used to populate a new shell cache.
+const MANIFEST_URL = "/api/sw-manifest";
+
+// Value sent to `navigationPreload.enable()`. The browser echoes it back on
+// the preload response so the worker can tell a preloaded navigation apart
+// from an ordinary fetch.
+const NAVIGATION_PRELOAD_HEADER = "lafiya-card-navigation";
+
+// Durable caches hold user data (saved emergency cards, offline packs,
+// facility shards, the kill-switch marker). Activation must never delete
+// them; only obsolete shell caches are pruned.
+const DURABLE_CACHE_PREFIXES = [
+  CARD_CACHE,
+  PACK_CACHE_PREFIX,
+  FACILITY_CACHE,
+  KILL_SWITCH_CACHE,
+];
+
+function isDurableCache(name) {
+  return DURABLE_CACHE_PREFIXES.some(
+    (prefix) => name === prefix || name.startsWith(prefix),
+  );
+}
+
+// Serialises read-modify-write sequences against a single cache so two
+// concurrent writers cannot both pass the budget check and overshoot it.
+const cacheLocks = new Map();
+function withCacheLock(cacheName, task) {
+  const previous = cacheLocks.get(cacheName) || Promise.resolve();
+  const run = previous.then(task, task);
+  cacheLocks.set(
+    cacheName,
+    run.then(
+      () => {},
+      () => {},
+    ),
+  );
+  return run;
+}
+
 // Kill-switch flag. When set, the worker stops handling fetch/cache events and
 // only responds to version probes and further kill-switch commands. Persisted
 // in a dedicated cache entry so it survives worker restarts.
@@ -199,9 +241,12 @@ self.addEventListener("install", (event) => {
         throw new Error(`Failed to load ${MANIFEST_URL}: ${response.status}`);
       }
       const manifest = await response.json();
-      const cacheName = `${CACHE_PREFIX}-${manifest.version}`;
+      const version = manifest.version || BUILD_VERSION;
+      const assets = Array.isArray(manifest.assets) ? manifest.assets : [];
+      const cacheName = `${CACHE_PREFIX}shell-${version}`;
       const cache = await caches.open(cacheName);
-      await cache.addAll(manifest.assets);
+      await cache.addAll(assets);
+      currentVersion = version;
       await self.skipWaiting();
     })(),
   );
