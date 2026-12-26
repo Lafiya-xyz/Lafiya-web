@@ -4,6 +4,8 @@ import type { LeaseRunner } from "@/lib/jobs/lease-runner";
 import { logInfo, logWarn } from "@/lib/logging/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
 
+import { scheduleReverificationVisits } from "./reverification-scheduler";
+
 /**
  * Durable workflow activity executor (Issue #970).
  *
@@ -186,6 +188,26 @@ export async function runWithLease<T>(
 /** Production runner backed by `public.job_leases`. */
 export const leasedRunner: LeaseRunner = (jobName, work) =>
   runWithLease(jobName, work);
+
+/**
+ * Daily re-verification scheduling job (Issue #1054).
+ *
+ * Runs under the shared job lease so only one runner schedules at a time.
+ * The underlying scheduler is idempotent (unique idempotency key per
+ * attestation + expiry window), so re-running the job never creates
+ * duplicate visit requests.
+ */
+export const REVERIFICATION_SCHEDULER_JOB = "reverification-scheduler";
+
+export function runReverificationSchedulerJob(
+  options: RunWithLeaseOptions = {},
+): Promise<ReturnType<typeof scheduleReverificationVisits>> {
+  return runWithLease(
+    REVERIFICATION_SCHEDULER_JOB,
+    () => scheduleReverificationVisits(),
+    options,
+  );
+}
 
 export interface RunWorkflowWithLeaseOptions extends RunWithLeaseOptions {
   /** Durable engine activity executor; defaults to running the activity inline. */

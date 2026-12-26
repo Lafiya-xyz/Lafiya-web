@@ -1,5 +1,6 @@
 import { type LeaseRunner, unleasedRunner } from "@/lib/jobs/lease-runner";
 import { logError, logInfo, logWarn } from "@/lib/logging/logger";
+import { PINNED_USDC_ISSUER } from "@/lib/stellar/assets";
 
 import type {
   AttestationSource,
@@ -120,6 +121,8 @@ export class PayoutIndexer {
     private readonly startPaymentCursor = "0",
     private readonly queue?: IndexerQueue,
     private readonly runLeased: LeaseRunner = unleasedRunner,
+    private readonly quarantine?: UnsolicitedQuarantineStore,
+    private readonly classifierConfig: Partial<InboundClassifierConfig> = {},
   ) {}
 
   /**
@@ -383,7 +386,56 @@ export class PayoutIndexer {
       let paymentConflictCount = 0;
       let maxPaymentLedger = paymentCheckpoint?.ledgerNumber ?? BigInt(0);
 
+      // Quarantine unsolicited inbound operations instead of applying them to
+      // the main payout tables. Aggregated counters keep the quarantine table
+      // size-bounded and never surface raw memo text.
+      const unsolicitedCounts = new Map<
+        string,
+        { count: number; sample: { source?: string; assetCode?: string; hasMemo: boolean } }
+      >();
+      let unsolicitedTotal = 0;
+
       for (const event of paymentPage.events) {
+        const classification = classifyInboundOperation(
+          {
+            source: event.source,
+            destination: event.destination,
+            assetCode: event.assetCode,
+            assetIssuer: event.assetIssuer,
+            memo: event.memo,
+            amount: event.amount,
+          },
+          this.classifierConfig,
+        );
+
+        if (classification === "unsolicited") {
+          unsolicitedTotal++;
+          const signature = unsolicitedSignature({
+            source: event.source,
+            assetCode: event.assetCode,
+            assetIssuer: event.assetIssuer,
+            memo: event.memo,
+          });
+          const existing = unsolicitedCounts.get(signature);
+          if (existing) {
+            existing.count++;
+          } else if (unsolicitedCounts.size < MAX_QUARANTINE_SIGNATURES) {
+            unsolicitedCounts.set(signature, {
+              count: 1,
+              sample: {
+                source: event.source,
+                assetCode: event.assetCode,
+                hasMemo: event.memo !== undefined && event.memo.length > 0,
+              },
+            });
+          }
+
+          if (event.ledger) {
+            maxPaymentLedger = BigInt(Math.max(Number(maxPaymentLedger), event.ledger));
+          }
+          continue;
+        }
+
         const result = await this.store.applyPayout(event);
 
         if (result.reorgDetected) {
@@ -411,6 +463,26 @@ export class PayoutIndexer {
         // Track max ledger for checkpoint (Horizon may not provide ledger_number)
         if (event.ledger) {
           maxPaymentLedger = BigInt(Math.max(Number(maxPaymentLedger), event.ledger));
+        }
+      }
+
+      // Persist aggregated quarantine counters and alert on unusual volume.
+      if (unsolicitedTotal > 0) {
+        if (this.quarantine) {
+          for (const [signature, entry] of unsolicitedCounts) {
+            await this.quarantine.recordUnsolicited(signature, entry.count, entry.sample);
+          }
+        }
+        if (unsolicitedTotal >= UNSOLICITED_VOLUME_ALERT_THRESHOLD) {
+          logWarn("Unusual volume of unsolicited inbound operations detected", {
+            unsolicitedTotal,
+            distinctSignatures: unsolicitedCounts.size,
+          });
+        } else {
+          logInfo("Unsolicited inbound operations quarantined", {
+            unsolicitedTotal,
+            distinctSignatures: unsolicitedCounts.size,
+          });
         }
       }
 
@@ -480,7 +552,8 @@ export class PayoutIndexer {
 
       const summary = {
         attestations: attestationPage.events.length,
-        payments: paymentPage.events.length,
+        payments: paymentPage.events.length - unsolicitedTotal,
+        unsolicitedPayments: unsolicitedTotal,
         attestationCursor: attestationPage.cursor,
         paymentCursor: paymentPage.cursor,
         attestationCheckpoint: attestationCheckpoint,

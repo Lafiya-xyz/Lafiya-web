@@ -9,6 +9,8 @@ import type {
   PayoutIndexerStore,
   StreamName,
   LedgerAwareApplyResult,
+  UnsolicitedOperation,
+  UnsolicitedVolumeCounter,
 } from "./types";
 import type {
   LedgerCheckpoint,

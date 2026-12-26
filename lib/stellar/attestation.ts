@@ -75,6 +75,62 @@ const protocolRuntimeConfig = getProtocolRuntimeConfig();
 export const ATTESTATION_TIMEOUT_MS = 2000;
 
 /**
+ * Maximum tolerated lag between the RPC's latest ledger close time and the
+ * server clock before attestation freshness/expiry decisions fail closed
+ * (Issue #1055). A lagging RPC must never yield "verified" for an attestation
+ * within the skew window of expiry.
+ */
+export const LEDGER_LAG_BUDGET_MS = 30_000;
+
+/**
+ * Skew window around an attestation's expiry within which a lagging RPC is
+ * treated as "unverified, checking…" rather than "verified".
+ */
+export const EXPIRY_SKEW_WINDOW_MS = 60_000;
+
+/**
+ * Result of an attestation read, carrying the ledger close time observed from
+ * the RPC so callers can make ledger-time-aware freshness decisions.
+ */
+export interface AttestationReadResult {
+  attestation: Attestation | null;
+  /** Ledger close time (ms since epoch) reported by the RPC, if available. */
+  latestLedgerCloseTime?: number;
+  /** True when the RPC's latest ledger is older than the lag budget. */
+  ledgerLagging: boolean;
+}
+
+/**
+ * Decide whether an attestation should be treated as "verified" given the
+ * ledger close time and the server clock. Fails closed (returns false) when
+ * the RPC is lagging beyond the budget and the attestation is within the skew
+ * window of expiry.
+ */
+export function isAttestationFresh(
+  attestation: Attestation | null,
+  latestLedgerCloseTime: number | undefined,
+  nowMs: number = Clock.now(),
+): boolean {
+  if (!attestation) return false;
+  if (attestation.revoked) return false;
+  if (attestation.expiry === undefined) return true;
+
+  const expiryMs = attestation.expiry * 1000;
+  const ledgerLagging =
+    latestLedgerCloseTime === undefined ||
+    nowMs - latestLedgerCloseTime > LEDGER_LAG_BUDGET_MS;
+
+  if (ledgerLagging) {
+    // Fail closed when within the skew window of expiry.
+    if (nowMs >= expiryMs - EXPIRY_SKEW_WINDOW_MS) return false;
+  }
+
+  // Judge on-chain validity by ledger time when available, else server time.
+  const authorityMs = latestLedgerCloseTime ?? nowMs;
+  return authorityMs < expiryMs;
+}
+
+/**
  * Circuit breaker states for protecting against cascading RPC failures.
  * CLOSED: normal operation, requests pass through
  * OPEN: fast-fail mode, no RPC attempts
@@ -148,7 +204,7 @@ export class CircuitBreaker {
    */
   private shouldAttemptReset(): boolean {
     if (this.lastFailureTime === null) return false;
-    const elapsed = Date.now() - this.lastFailureTime;
+    const elapsed = Clock.now() - this.lastFailureTime;
     return elapsed >= this.config.cooldownMs;
   }
 
@@ -166,7 +222,7 @@ export class CircuitBreaker {
    */
   private onFailure(): void {
     this.failureCount++;
-    this.lastFailureTime = Date.now();
+    this.lastFailureTime = Clock.now();
     if (this.failureCount >= this.config.failureThreshold) {
       this.state = "OPEN";
     }
@@ -427,12 +483,16 @@ function handleSimulationFailure(
  */
 async function fetchAttestationUncached(
   recordHash: string,
-): Promise<Attestation | null> {
+): Promise<AttestationReadResult> {
   return attestationBreaker.execute(async () => {
     // Mock attestations are intentionally limited to explicitly non-production
     // environments. A production process cannot reach this branch.
     if (!serverEnv.ATTESTATION_CONTRACT_ID) {
-      return MOCK_ATTESTATIONS.get(recordHash) ?? null;
+      return {
+        attestation: MOCK_ATTESTATIONS.get(recordHash) ?? null,
+        latestLedgerCloseTime: undefined,
+        ledgerLagging: false,
+      };
     }
 
     const envelope = buildInvokeContractEnvelope(
@@ -498,12 +558,24 @@ async function fetchAttestationUncached(
       throw new AttestationContractError("empty simulation response");
     }
 
+    const latestLedgerCloseTime =
+      typeof body.latestLedgerCloseTime === "number"
+        ? body.latestLedgerCloseTime * 1000
+        : undefined;
+    const ledgerLagging =
+      latestLedgerCloseTime === undefined ||
+      Clock.now() - latestLedgerCloseTime > LEDGER_LAG_BUDGET_MS;
+
     const returnValue = body.result?.results?.[0]?.xdr;
     if (!returnValue) {
-      return null;
+      return { attestation: null, latestLedgerCloseTime, ledgerLagging };
     }
 
-    return decodeAttestation(decodeScVal(returnValue), recordHash);
+    return {
+      attestation: decodeAttestation(decodeScVal(returnValue), recordHash),
+      latestLedgerCloseTime,
+      ledgerLagging,
+    };
   });
 }
 
@@ -517,7 +589,7 @@ export const attestationFlight = new Singleflight({
   ttlMs: ATTESTATION_TIMEOUT_MS * 2,
 });
 
-function fetchAttestationCoalesced(recordHash: string): Promise<Attestation | null> {
+function fetchAttestationCoalesced(recordHash: string): Promise<AttestationReadResult> {
   return attestationFlight.do(recordHash, () => fetchAttestationUncached(recordHash));
 }
 

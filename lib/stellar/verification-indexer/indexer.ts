@@ -69,7 +69,6 @@ export interface VerificationShardOptions {
   workerId?: string;
   now?: () => number;
 }
-=======
 
 function invalidReason(event: FinalizedAttestationEvent): string | null {
   if (!event.eventId || !event.intentId || !event.transactionHash)
@@ -131,6 +130,30 @@ export class VerificationIndexer {
   ) {}
 
   /**
+   * Expose actual TTL-extension spend for scraping alongside the capacity
+   * model's forecast (Issue #1056). Returns zeroed metrics when no recorder is
+   * configured.
+   */
+  async getRentSpendMetrics(): Promise<RentSpendMetrics> {
+    if (!this.rentSpend) return { ...EMPTY_RENT_METRICS };
+    return this.rentSpend.getRentSpendMetrics();
+  }
+
+  private async recordRentSpend(
+    event: FinalizedAttestationEvent,
+  ): Promise<void> {
+    if (!this.rentSpend) return;
+    const observed = ttlExtensionFee(event);
+    if (!observed) return;
+    await this.rentSpend.recordTtlExtension({
+      transactionHash: event.transactionHash,
+      ledgerSequence: event.ledgerSequence,
+      feeStroops: observed.feeStroops,
+      extendedEntries: observed.extendedEntries,
+    });
+  }
+
+  /**
    * Run one indexing pass while holding the `verification-indexer` lease
    * (Issue #694), so concurrent invocations never process the same window.
    */
@@ -185,6 +208,7 @@ export class VerificationIndexer {
           quarantined += 1;
         } else {
           await this.store.applyFinalized(event);
+          await this.recordRentSpend(event);
           applied += 1;
         }
       }
@@ -430,6 +454,7 @@ export class VerificationIndexer {
         await this.store.quarantine(event.eventId || "invalid-event", reason);
       } else {
         await this.store.applyFinalized(event);
+        await this.recordRentSpend(event);
         applied += 1;
       }
     }
