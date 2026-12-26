@@ -1,5 +1,5 @@
 import { NextRequest } from "next/server";
-import { describe, expect, it, vi } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 
 // docs/card-caching-strategy.md is the source of truth for what the live
 // /card/* response headers must be: "Live: /card/* uses dynamic,

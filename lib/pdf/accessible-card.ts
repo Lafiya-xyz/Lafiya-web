@@ -7,6 +7,10 @@ import { deflateSync } from "node:zlib";
 
 import QRCode from "qrcode";
 
+import {
+  toCardViewModel,
+  type CardViewModelV1,
+} from "@/lib/clinical/card-view-model";
 import type { PrintableCard } from "@/lib/phi/projections/pdf-data";
 
 import { readTtfMetrics, type TtfMetrics } from "./ttf";
@@ -227,20 +231,85 @@ export interface CardBlocksOptions {
   printedOn?: string;
 }
 
+/** Font sizes (pt) for one rendition. Sizes are the only thing that differs. */
+interface RenditionSizes {
+  title: number;
+  identity: number;
+  heading: number;
+  value: number;
+  contact: number;
+  footnote: number;
+}
+
+const STANDARD_SIZES: RenditionSizes = {
+  title: 20,
+  identity: 12,
+  heading: 10,
+  value: 13,
+  contact: 12,
+  footnote: 8,
+};
+
+const LARGE_PRINT_SIZES: RenditionSizes = {
+  title: 30,
+  identity: 20,
+  heading: 18,
+  value: 22,
+  contact: 20,
+  footnote: 18,
+};
+
+/**
+ * Issue #1026: every rendition reads the CardViewModel, so section order,
+ * prominence (boxed) and withheld/none wording come from `lib/clinical`, not
+ * from this file.
+ */
+function viewModelFieldBlocks(
+  vm: CardViewModelV1,
+  sizes: RenditionSizes,
+): Block[] {
+  const blocks: Block[] = [];
+  for (const section of vm.sections) {
+    blocks.push({
+      tag: "H2",
+      text: section.heading,
+      size: sizes.heading,
+      gray: true,
+    });
+    if (section.id === "emergency_contacts" && section.items.length > 0) {
+      for (const item of section.items) {
+        blocks.push({ tag: "P", text: item, size: sizes.contact });
+      }
+      continue;
+    }
+    blocks.push({
+      tag: "P",
+      text:
+        section.items.length > 0
+          ? section.items.join(", ")
+          : (section.notice ?? ""),
+      size: sizes.value,
+      boxed: section.prominence === "critical",
+    });
+  }
+  return blocks;
+}
+
+function identityBlock(vm: CardViewModelV1, sizes: RenditionSizes): Block {
+  return { tag: "P", text: vm.identity.line, size: sizes.identity, gray: true };
+}
+
 /** Reading order == visual order: identity, then the most critical fields. */
 export function cardBlocks(
   card: PrintableCard,
   cardUrl: string,
   options: CardBlocksOptions = {},
 ): Block[] {
+  const vm = toCardViewModel(card, { locale: "en" });
   const blocks: Block[] = [
-    { tag: "H1", text: "Emergency Card", size: 20 },
-    {
-      tag: "P",
-      text: `${card.name ?? "Name withheld"}${card.age !== null ? ` - ${card.age} years old` : ""}`,
-      size: 12,
-      gray: true,
-    },
+    { tag: "H1", text: "Emergency Card", size: STANDARD_SIZES.title },
+    identityBlock(vm, STANDARD_SIZES),
+    ...viewModelFieldBlocks(vm, STANDARD_SIZES),
   ];
   const field = (label: string, value: string, boxed = false) =>
     blocks.push(
@@ -313,12 +382,15 @@ export function cardBlocks(
  * read by a person, and the URL is printed in full instead.
  */
 export function largePrintBlocks(card: PrintableCard): Block[] {
-  const blocks: Block[] = [
-    { tag: "H1", text: "Emergency Card", size: 30 },
+  const vm = toCardViewModel(card, { locale: "en" });
+  return [
+    { tag: "H1", text: "Emergency Card", size: LARGE_PRINT_SIZES.title },
+    identityBlock(vm, LARGE_PRINT_SIZES),
+    ...viewModelFieldBlocks(vm, LARGE_PRINT_SIZES),
     {
       tag: "P",
-      text: `${card.name ?? "Name withheld"}${card.age !== null ? ` - ${card.age} years old` : ""}`,
-      size: 20,
+      text: "Not a medical device. Not a substitute for professional medical judgment.",
+      size: LARGE_PRINT_SIZES.footnote,
       gray: true,
     },
   ];

@@ -1,0 +1,96 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "CardViewModel v1",
+  "description": "Intermediate representation of the emergency card. Projections produce it; every renderer (HTML, PDF, wallet, offline) consumes only it. Contains only fields already in EMERGENCY_FIELD_ALLOWLIST. Needs PHI reviewer approval.",
+  "type": "object",
+  "required": ["contract", "version", "locale", "identity", "freshness", "verification", "sections"],
+  "additionalProperties": false,
+  "properties": {
+    "contract": { "const": "lafiya.card-view-model" },
+    "version": { "const": 1 },
+    "locale": { "type": "string", "pattern": "^[a-z]{2}(-[A-Z]{2})?$" },
+    "identity": {
+      "type": "object",
+      "required": ["name", "ageYears", "line"],
+      "additionalProperties": false,
+      "properties": {
+        "name": { "type": ["string", "null"], "maxLength": 200 },
+        "ageYears": { "type": ["integer", "null"], "minimum": 0, "maximum": 150 },
+        "line": { "type": "string", "maxLength": 400, "description": "Localized display line, e.g. 'Name withheld - 34 years old'." }
+      }
+    },
+    "freshness": {
+      "type": "object",
+      "required": ["recordUpdatedAt", "authorizationExpiresAt"],
+      "additionalProperties": false,
+      "properties": {
+        "recordUpdatedAt": { "type": ["string", "null"] },
+        "authorizationExpiresAt": { "type": ["string", "null"] }
+      }
+    },
+    "verification": {
+      "type": "object",
+      "required": ["state"],
+      "additionalProperties": false,
+      "properties": {
+        "state": {
+          "enum": [
+            "unverified",
+            "submitted",
+            "confirming",
+            "verified",
+            "expired",
+            "revoked",
+            "superseded",
+            "conflicted",
+            "unavailable"
+          ]
+        }
+      }
+    },
+    "sections": {
+      "type": "array",
+      "minItems": 7,
+      "maxItems": 7,
+      "description": "Ordered. Renderers print sections in array order; they must not reorder or drop them.",
+      "items": {
+        "type": "object",
+        "required": ["id", "heading", "prominence", "severity", "disclosure", "items", "notice"],
+        "additionalProperties": false,
+        "properties": {
+          "id": {
+            "enum": [
+              "allergies",
+              "medications",
+              "chronic_conditions",
+              "blood_group",
+              "genotype",
+              "emergency_contacts",
+              "language"
+            ]
+          },
+          "heading": { "type": "string", "maxLength": 100 },
+          "prominence": {
+            "enum": ["critical", "standard"],
+            "description": "'critical' sections are drawn with emphasis (boxed/bold)."
+          },
+          "severity": {
+            "enum": ["high", "normal"],
+            "description": "'high' when the section holds a high-criticality allergy."
+          },
+          "disclosure": { "enum": ["disclosed", "withheld", "pin_required"] },
+          "items": {
+            "type": "array",
+            "maxItems": 200,
+            "items": { "type": "string", "maxLength": 500 }
+          },
+          "notice": {
+            "type": ["string", "null"],
+            "maxLength": 200,
+            "description": "Localized text shown when there are no items, or when the value is withheld."
+          }
+        }
+      }
+    }
+  }
+}

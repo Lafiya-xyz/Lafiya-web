@@ -554,3 +554,35 @@ describe("verifyRpcHostResolution (#525)", () => {
     );
   });
 });
+
+describe("canonical origins (#1027)", () => {
+  it("fails startup in production when PUBLIC_ORIGINS is missing", () => {
+    expect(() => getRuntimeConfig(productionEnv())).toThrow(
+      "PUBLIC_ORIGINS_REQUIRED",
+    );
+  });
+
+  it("fails startup when PUBLIC_ORIGINS uses a non-https scheme in production", () => {
+    expect(() =>
+      getRuntimeConfig(productionEnv({ PUBLIC_ORIGINS: "http://lafiya.xyz" })),
+    ).toThrow("PUBLIC_ORIGINS_INSECURE_SCHEME");
+  });
+
+  it("fails startup on a malformed PUBLIC_ORIGINS entry", () => {
+    expect(() =>
+      getRuntimeConfig(baseEnv({ PUBLIC_ORIGINS: "https://lafiya.xyz/path" })),
+    ).toThrow("PUBLIC_ORIGINS_INVALID");
+  });
+
+  it("exposes the primary origin first in production", () => {
+    const config = getRuntimeConfig(
+      productionEnv({
+        PUBLIC_ORIGINS: "https://lafiya.xyz,https://www.lafiya.xyz",
+      }),
+    );
+    expect(config.publicOrigins).toEqual([
+      "https://lafiya.xyz",
+      "https://www.lafiya.xyz",
+    ]);
+  });
+});

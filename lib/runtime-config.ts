@@ -666,6 +666,25 @@ export function getRuntimeConfig(
         config.VAPID_SUBJECT,
     );
 
+  // Issue #1027: production must pin its canonical origins; a missing
+  // allowlist would leave absolute URLs derived from request headers.
+  let configuredOrigins: string[];
+  try {
+    configuredOrigins = resolvePublicOrigins(env);
+  } catch (error) {
+    throw new RuntimeConfigError(
+      "PUBLIC_ORIGINS_INVALID",
+      error instanceof PublicOriginsError ? error.message : undefined,
+    );
+  }
+  if (isProductionDeployment(env)) {
+    requireConfigured(configuredOrigins.length > 0, "PUBLIC_ORIGINS_REQUIRED");
+    requireConfigured(
+      configuredOrigins.every((origin) => origin.startsWith("https://")),
+      "PUBLIC_ORIGINS_INSECURE_SCHEME",
+    );
+  }
+
   if (isProduction) {
     requireConfigured(config.PUBLIC_ORIGINS, "PUBLIC_ORIGINS_REQUIRED");
     requireConfigured(attestationMode === "live", "PRODUCTION_MOCK_FORBIDDEN");
