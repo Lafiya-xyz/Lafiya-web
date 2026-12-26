@@ -26,6 +26,18 @@ const card: PrintableCard = {
 };
 const url = "https://lafiya.xyz/card/abc123";
 
+describe("withheld special-category fields in the card PDF (issue #1043)", () => {
+  it("prints a withheld list as withheld, never as 'None recorded' or values", () => {
+    const text = JSON.stringify(
+      cardBlocks({ ...card, medications: null, chronic_conditions: null }, url),
+    );
+    expect(text).toContain("Not included on this copy");
+    expect(text).not.toContain("Metformin");
+    expect(text).not.toContain("Type 2 diabetes");
+    expect(text).not.toContain("None recorded");
+  });
+});
+
 describe("accessible card PDF", () => {
   const pdf = buildCardPdf(card, url, "123456");
 

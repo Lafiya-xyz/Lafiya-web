@@ -247,53 +247,47 @@ registerEventCatalogEntry({
 });
 
 /**
- * subject:erasure_requested (issue #1046)
+ * patient_deceased:status_changed (issue #1116)
  *
- * Emitted once per partner that received the subject's data, when the subject
- * deletes their account. `subject_ref` is the pairwise subject id for that
- * partner (keyed HMAC, not the raw user id). No other subject data is carried.
+ * Emitted when a deceased-status workflow is initiated or reversed. Carries
+ * only opaque identifiers — never PHI, names, or capability tokens.
  */
-const erasureRequestedV1Schema = z.object({
+const patientDeceasedV1Schema = z.object({
   schema_version: z.literal(1),
-  partner_id: z.string().min(1).max(128),
-  subject_ref: z.string().regex(/^[0-9a-f]{64}$/),
-  notice_id: z.string().uuid(),
-  requested_at: z.iso.datetime(),
+  card_public_id: z.string().min(1),
+  workflow_id: z.string().uuid(),
+  action: z.enum(["initiated", "reversed"]),
 });
 
-export type ErasureRequestedV1 = z.infer<typeof erasureRequestedV1Schema>;
+export type PatientDeceasedV1 = z.infer<typeof patientDeceasedV1Schema>;
+export type PatientDeceasedPayload = PatientDeceasedV1;
 
 registerOutboxSchema({
-  key: "subject:erasure_requested",
+  key: "patient_deceased:status_changed",
   currentVersion: 1,
-  versions: [{ version: 1, schema: erasureRequestedV1Schema }],
+  versions: [{ version: 1, schema: patientDeceasedV1Schema }],
 });
 
 registerEventCatalogEntry({
-  key: "subject:erasure_requested",
-  channel: "subject/erasure_requested",
+  key: "patient_deceased:status_changed",
+  channel: "patient_deceased/status_changed",
   summary:
-    "Emitted per partner holding a subject's data when the subject deletes their account; partners acknowledge erasure against an SLA.",
+    "Emitted when a deceased-status workflow is initiated or reversed; carries only opaque identifiers.",
   producer: {
-    id: "account-deletion",
-    description: "Account deletion path (outbox producer).",
+    id: "deceased-workflow",
+    description: "Deceased-status workflow write path (outbox producer).",
   },
   consumers: [
     {
       id: "outbox-dispatcher",
-      description: "Records the notice as queued for the partner.",
-    },
-    {
-      id: "partner-erasure-notices",
-      description: "Partner pulls open notices and acknowledges erasure.",
+      description: "Delivers the event to downstream handlers.",
     },
   ],
   classification: {
     schema_version: "public",
-    partner_id: "internal",
-    subject_ref: "pii",
-    notice_id: "internal",
-    requested_at: "public",
+    card_public_id: "internal",
+    workflow_id: "internal",
+    action: "public",
   },
 });
 

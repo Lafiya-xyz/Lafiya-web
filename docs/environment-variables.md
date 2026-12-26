@@ -36,6 +36,7 @@ Copy `.env.example` to `.env.local` and fill in the values. Variables marked **R
 | `PAYOUT_INDEXER_ENABLED` | Optional | server | public | `booleanStringSchema.default(false)` |
 | `PAYOUT_INDEXER_START_LEDGER` | Optional | server | public | `z.coerce.number().int().positive().optional()` |
 | `PAYOUT_INDEXER_START_PAYMENT_CURSOR` | Optional | server | public | `optionalString` |
+| `PUBLIC_ORIGINS` | Optional | server | public | `optionalString` |
 | `PURGE_LIMITS_CRON_SECRET` | Optional | server | secret | `optionalString` |
 | `BULK_EXPORT_CRON_SECRET` | Optional | server | secret | `optionalString` |
 | `SENTRY_DSN` | Optional | server | public | `optionalUrl` |
@@ -150,6 +151,19 @@ All-or-nothing group: set `PAYOUT_INDEXER_ENABLED=true` only when every variable
 | `PAYOUT_INDEXER_CRON_SECRET_PREVIOUS` | Optional during rotation | **No — secret** | Previous bearer token accepted alongside the current token during a rotation. If set, it must be at least 32 characters. | _(old token during rotation)_ |
 
 ---
+
+## Canonical public origins (issue #1027 — required in production)
+
+`PUBLIC_ORIGINS` is a comma-separated allowlist of the origins Lafiya may put in absolute URLs: card links, QR codes, wallet passes and email links. The first entry is the primary origin.
+
+- **Production (`production` / `mainnet`):** required. Startup fails with `PUBLIC_ORIGINS_REQUIRED` if it is missing, and `PUBLIC_ORIGINS_INVALID` if an entry is not a bare `https://` origin.
+- **Request headers never add an origin.** `X-Forwarded-Host` / `Host` can only select an entry that is already listed. Any other host falls back to the primary origin and logs `host_header_rejected`. In production, `proxy.ts` answers requests with a foreign `Host` with `421 Misdirected Request`.
+- **Vercel previews:** when `PUBLIC_ORIGINS` is unset, the allowlist is derived from `VERCEL_BRANCH_URL` and `VERCEL_URL` only.
+- **Other environments:** defaults to `http://localhost:3000`.
+
+```bash
+PUBLIC_ORIGINS=https://lafiya.xyz,https://staging.lafiya.xyz
+```
 
 ## Client IP resolution / rate-limit garbage collection (optional)
 

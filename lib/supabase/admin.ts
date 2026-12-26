@@ -19,7 +19,7 @@ export const ADMIN_PURPOSES = [
   "job-lease",
   "wallet-passes",
   "synthetic-monitor",
-  "retention-purge",
+  "abuse-reports",
 ] as const;
 
 export type AdminPurpose = (typeof ADMIN_PURPOSES)[number];

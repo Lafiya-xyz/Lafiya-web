@@ -25,6 +25,12 @@ export function digestCapability(rawCapability: string): string {
   return createHash("sha256").update(rawCapability).digest("hex");
 }
 
+export {
+  isSpecialCategoryField,
+  SPECIAL_CATEGORY_FIELDS,
+  type SpecialCategoryField,
+} from "./special-category";
+
 export const EMERGENCY_FIELD_ALLOWLIST = Object.freeze({
   name: true,
   age: true,

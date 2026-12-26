@@ -59,7 +59,6 @@ export function ScannerView() {
   const [ocrMessage, setOcrMessage] = useState<string | null>(null);
   const checkCodeInputRef = useRef<HTMLInputElement | null>(null);
   const verifyHeadingRef = useRef<HTMLHeadingElement | null>(null);
-=======
 
   const stopStream = useCallback(() => {
     if (streamRef.current) {
