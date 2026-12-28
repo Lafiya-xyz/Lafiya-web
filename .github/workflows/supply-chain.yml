@@ -34,7 +34,7 @@ jobs:
       - run: npm run rebuild:allowlisted
       - run: npm run ci:check-action-pins
       - run: npm audit --omit=dev --audit-level=high
-      - uses: trufflesecurity/trufflehog@4dd8831c5f12599465d4d45c3c447b4018a34c85 # v3.97.9
+      - uses: trufflesecurity/trufflehog@3dc82c45120c916f3c5bbc5d56f4a75bbb70cb47 # v3.101.0
         with:
           path: ./
           extra_args: --only-verified
