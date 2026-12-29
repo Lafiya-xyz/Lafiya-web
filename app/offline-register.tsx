@@ -455,6 +455,8 @@ const READINESS_LABEL: Record<ReadinessReport["state"], string> = {
   evicted: "Your offline copy was removed by this browser",
   missing: "No offline copy saved on this device yet — open your card once while online",
   unsupported: "This browser can't keep an offline copy",
+  "time-unknown":
+    "We can't tell how old your offline copy is — open your card while online to refresh it",
 };
 
 function ReadinessDetails({

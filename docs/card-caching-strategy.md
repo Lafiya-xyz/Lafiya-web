@@ -4,7 +4,7 @@
 
 Live public-card responses are deliberately dynamic and `no-store`; only the
 service worker retains a bounded, explicit offline envelope. See
-[ADR-003](adr-003-emergency-access-capabilities.md) for the capability and
+[ADR-003](adr/0003-emergency-access-capabilities.md) for the capability and
 offline trust model.
 
 ## Problem

@@ -1,3 +1,5 @@
+import { DomainError } from "@/lib/errors/domain-error";
+
 /**
  * Security-relevant account event catalogue.
  *
@@ -274,7 +276,9 @@ export function getSecurityEventTemplate(
 ): SecurityEventTemplate {
   const template = SECURITY_EVENT_CATALOGUE[type];
   if (!template) {
-    throw new Error(`Unknown security event type: ${type}`);
+    throw new DomainError("SECURITY_EVENT_UNKNOWN", {
+      details: { eventType: type },
+    });
   }
   return template;
 }

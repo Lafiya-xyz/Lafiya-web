@@ -1,3 +1,7 @@
+import type { SupabaseClient } from "@supabase/supabase-js";
+
+import { serverEnv } from "@/lib/env-server";
+import { enqueueErasureNotices } from "@/lib/privacy/erasure";
 import type { createAdminClient } from "@/lib/supabase/admin";
 import { voidWalletPasses } from "@/lib/wallet-passes/updates-runtime";
 
@@ -33,9 +37,96 @@ export async function deleteAccountAndData(
   admin: AdminClient,
   userId: string,
 ): Promise<void> {
-  // 0. Crypto-shred: destroy the per-user DEK before deleting any rows so that
-  //    residual ciphertext in backups becomes undecryptable. The audit row
-  //    records only the event and a key fingerprint, never PHI.
+  // 1. Revoke all active capability shares first so no previously-shared link
+  //    can resolve to the patient's data, even if later steps are delayed.
+  //
+  //    The `Update: never` type on emergency_capabilities prevents unintended
+  //    mutations from client-side code. The service-role admin client used
+  //    here bypasses RLS, so the cast to `unknown` is intentional and safe.
+  const { error: revokeError } = await (
+    admin.from("emergency_capabilities") as unknown as {
+      update: (
+        data: { revoked_at: string },
+      ) => { eq: (col: string, val: string) => { is: (col: string, val: null) => Promise<{ error: { message: string } | null }> } };
+    }
+  )
+    .update({ revoked_at: new Date().toISOString() })
+    .eq("user_id", userId)
+    .is("revoked_at", null);
+
+  if (revokeError) {
+    throw new DomainError("ACCOUNT_CAPABILITY_REVOKE_FAILED", {
+      cause: revokeError,
+    });
+  }
+
+  // 1b. Void wallet passes for those capabilities and drop their device
+  //     registrations (issue #771) so wallets stop showing a live card.
+  const { data: capabilityRows, error: capabilityListError } = await (
+    admin.from("emergency_capabilities") as unknown as {
+      select: (cols: string) => {
+        eq: (col: string, val: string) => Promise<{
+          data: { token_digest: string }[] | null;
+          error: { message: string } | null;
+        }>;
+      };
+    }
+  )
+    .select("token_digest")
+    .eq("user_id", userId);
+
+  if (capabilityListError) {
+    throw new DomainError("ACCOUNT_CAPABILITY_LIST_FAILED", {
+      cause: capabilityListError,
+    });
+  }
+  await voidWalletPasses((capabilityRows ?? []).map((r) => r.token_digest));
+
+  // 2. Remove avatar storage objects. Supabase Storage does not cascade on
+  //    auth user deletion, so this must be explicit.
+  //
+  //    Responsive variants (AVIF/WebP/JPEG at 96/192/400 px) are stored as
+  //    sibling objects under the same `userId/` prefix, so listing the prefix
+  //    and removing every object covers both the original upload and all
+  //    generated variants without leaving orphans behind.
+  while (true) {
+    const { data: objects, error: listError } = await admin.storage
+      .from("avatars")
+      .list(userId, { limit: AVATAR_DELETE_BATCH_SIZE, offset: 0 });
+
+    if (listError) {
+      throw new DomainError("ACCOUNT_AVATAR_LIST_FAILED", { cause: listError });
+    }
+
+    if (!objects || objects.length === 0) {
+      break;
+    }
+
+    const paths = objects.map((object) => `${userId}/${object.name}`);
+    const { error: removeError } = await admin.storage
+      .from("avatars")
+      .remove(paths);
+
+    if (removeError) {
+      throw new DomainError("ACCOUNT_AVATAR_REMOVE_FAILED", {
+        cause: removeError,
+      });
+    }
+  }
+
+  // 3. Delete the auth user. The DB cascade removes the profiles row and all
+  //    remaining relational data tied to this user_id. This must happen before
+  //    the DEK is destroyed so the key is never gone while the account can
+  //    still sign in.
+  const { error: deleteError } = await admin.auth.admin.deleteUser(userId);
+
+  if (deleteError) {
+    throw new DomainError("ACCOUNT_AUTH_DELETE_FAILED", { cause: deleteError });
+  }
+
+  // 4. Crypto-shred last: destroy the per-user DEK so residual ciphertext in
+  //    point-in-time backups becomes undecryptable. The audit row records only
+  //    the event and a key fingerprint, never PHI.
   const { data: keyRow, error: keyLookupError } = await (
     admin.from("user_data_keys") as unknown as {
       select: (cols: string) => {
@@ -100,97 +191,5 @@ export async function deleteAccountAndData(
       `Failed to record key shred event: ${auditError.message}`,
       { cause: auditError },
     );
-  }
-
-  // 1. Revoke all active capability shares so no previously-shared link can
-  //    resolve to the patient's data after deletion.
-  //
-  //    The `Update: never` type on emergency_capabilities prevents unintended
-  //    mutations from client-side code. The service-role admin client used
-  //    here bypasses RLS, so the cast to `unknown` is intentional and safe.
-  const { error: revokeError } = await (
-    admin.from("emergency_capabilities") as unknown as {
-      update: (
-        data: { revoked_at: string },
-      ) => { eq: (col: string, val: string) => { is: (col: string, val: null) => Promise<{ error: { message: string } | null }> } };
-    }
-  )
-    .update({ revoked_at: new Date().toISOString() })
-    .eq("user_id", userId)
-    .is("revoked_at", null);
-
-  if (revokeError) {
-    throw new Error(
-      `Failed to revoke capability shares: ${revokeError.message}`,
-      { cause: revokeError },
-    );
-  }
-
-  // 1b. Void wallet passes for those capabilities and drop their device
-  //     registrations (issue #771) so wallets stop showing a live card.
-  const { data: capabilityRows, error: capabilityListError } = await (
-    admin.from("emergency_capabilities") as unknown as {
-      select: (cols: string) => {
-        eq: (col: string, val: string) => Promise<{
-          data: { token_digest: string }[] | null;
-          error: { message: string } | null;
-        }>;
-      };
-    }
-  )
-    .select("token_digest")
-    .eq("user_id", userId);
-
-  if (capabilityListError) {
-    throw new Error(
-      `Failed to list capability shares: ${capabilityListError.message}`,
-      { cause: capabilityListError },
-    );
-  }
-  await voidWalletPasses((capabilityRows ?? []).map((r) => r.token_digest));
-
-  // 2. Remove avatar storage objects. Supabase Storage does not cascade on
-  //    auth user deletion, so this must be explicit.
-  //
-  //    Responsive variants (AVIF/WebP/JPEG at 96/192/400 px) are stored as
-  //    sibling objects under the same `userId/` prefix, so listing the prefix
-  //    and removing every object covers both the original upload and all
-  //    generated variants without leaving orphans behind.
-  while (true) {
-    const { data: objects, error: listError } = await admin.storage
-      .from("avatars")
-      .list(userId, { limit: AVATAR_DELETE_BATCH_SIZE, offset: 0 });
-
-    if (listError) {
-      throw new Error(`Failed to list account avatars: ${listError.message}`, {
-        cause: listError,
-      });
-    }
-
-    if (!objects || objects.length === 0) {
-      break;
-    }
-
-    const paths = objects.map((object) => `${userId}/${object.name}`);
-    const { error: removeError } = await admin.storage
-      .from("avatars")
-      .remove(paths);
-
-    if (removeError) {
-      throw new Error(
-        `Failed to remove account avatars: ${removeError.message}`,
-        { cause: removeError },
-      );
-    }
-  }
-
-  // 3. Delete the auth user. The DB cascade removes the profiles row and all
-  //    remaining relational data tied to this user_id.
-  const { error: deleteError } = await admin.auth.admin.deleteUser(userId);
-
-  if (deleteError) {
-    throw new Error(`Failed to delete account: ${deleteError.message}`, {
-      cause: deleteError,
-    });
   }
 }

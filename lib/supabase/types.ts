@@ -146,6 +146,17 @@ export type EmergencyContactNotificationEventRow = {
   sent_at: string;
 };
 
+/** Row shape of public.outbox (issue #624). Internal infrastructure table. */
+export type OutboxRow = {
+  id: string;
+  event_type: string;
+  payload: Record<string, unknown>;
+  created_at: string;
+  dispatched_at: string | null;
+  attempts: number;
+  last_error: string | null;
+};
+
 export type DisclosurePolicy = {
   version: 1;
   fields: Record<string, boolean>;
@@ -546,6 +557,16 @@ export type RateLimitRow = {
   updated_at: string;
 };
 
+/** Row shape of public.legal_holds (Issue #1045). */
+export type LegalHoldRow = {
+  id: string;
+  table_name: string;
+  subject_key: string;
+  reason: string;
+  placed_at: string;
+  released_at: string | null;
+};
+
 /** Return row shape of public.rate_limit_record_failure(p_key text). */
 export type RateLimitRecordFailureRow = {
   attempts: number;
@@ -763,6 +784,13 @@ export type Database = {
       funnel_daily_counts: {
         Row: FunnelDailyCountRow;
         // Written only through funnel_increment().
+        Insert: never;
+        Update: never;
+        Relationships: [];
+      };
+      legal_holds: {
+        Row: LegalHoldRow;
+        // Service-role tooling only; no client access (RLS, no policies).
         Insert: never;
         Update: never;
         Relationships: [];
@@ -1178,6 +1206,18 @@ export type Database = {
       purge_expired_user_sessions: {
         Args: Record<string, never>;
         Returns: number;
+      };
+      my_session_lifetime: {
+        Args: Record<string, never>;
+        Returns: {
+          issued_at_ms: number;
+          last_seen_at_ms: number;
+          is_chw: boolean;
+        }[];
+      };
+      end_my_session_by_policy: {
+        Args: { p_reason: "idle_timeout" | "absolute_timeout"; p_tiers: string[] };
+        Returns: boolean;
       };
       rate_limit_record_failure: {
         Args: { p_key: string };

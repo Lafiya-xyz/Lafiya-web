@@ -1,5 +1,7 @@
 import type { EmergencyCardRow } from "@/lib/supabase/types";
 
+import { isSpecialCategoryField } from "./special-category";
+
 type OfflineEnvelopeSourceProps = {
   card: EmergencyCardRow;
   authorizationKind: "legacy" | "capability";
@@ -68,6 +70,14 @@ export async function resolveEmergencyCardSource<T>(
 }
 
 /**
+ * Issue #1043: special-category values are withheld from the offline source
+ * (null) so the service worker never caches them. Online views are unchanged.
+ */
+function offlineValue<T>(field: string, value: T): T | null {
+  return isSpecialCategoryField(field) ? null : value;
+}
+
+/**
  * An inert, structured source document for the service worker. The worker
  * extracts this exact JSON into its own versioned Cache Storage envelope; it
  * never retains this page's rendered HTML. `</` is escaped to keep patient
@@ -102,44 +112,50 @@ export function OfflineEnvelopeSource({
       bloodGroup: card.blood_group,
       genotype: card.genotype,
       allergies: card.allergies,
-      medications: card.medications,
-      chronicConditions: card.chronic_conditions,
+      medications: offlineValue("medications", card.medications),
+      chronicConditions: offlineValue(
+        "chronic_conditions",
+        card.chronic_conditions,
+      ),
       emergencyContacts: card.emergency_contacts,
       language: card.language,
     },
   }).replace(/</g, "\\u003c");
 
+  const script = (
+    <script
+      id="lafiya-offline-envelope-source"
+      type="application/json"
+      // JSON is generated server-side from a constrained projection. Escaping
+      // `<` above prevents a user string from breaking out of this inert tag.
+      dangerouslySetInnerHTML={{ __html: source }}
+    />
+  );
+  if (!timeUnknown) return script;
+
   return (
     <>
-      <script
-        id="lafiya-offline-envelope-source"
-        type="application/json"
-        // JSON is generated server-side from a constrained projection. Escaping
-        // `<` above prevents a user string from breaking out of this inert tag.
-        dangerouslySetInnerHTML={{ __html: source }}
-      />
-      {timeUnknown ? (
-        <div
-          id="lafiya-freshness-unknown"
-          role="status"
-          aria-live="polite"
-          data-freshness-state="unknown"
-          style={{
-            margin: "0.75rem 0",
-            padding: "0.75rem 1rem",
-            border: "2px solid #b45309",
-            borderRadius: "0.5rem",
-            background: "#fffbeb",
-            color: "#78350f",
-            fontWeight: 600,
-          }}
-        >
-          <strong>{FRESHNESS_UNKNOWN_COPY.label}</strong>
-          <p style={{ margin: "0.25rem 0 0", fontWeight: 400 }}>
-            {FRESHNESS_UNKNOWN_COPY.detail}
-          </p>
-        </div>
-      ) : null}
+      {script}
+      <div
+        id="lafiya-freshness-unknown"
+        role="status"
+        aria-live="polite"
+        data-freshness-state="unknown"
+        style={{
+          margin: "0.75rem 0",
+          padding: "0.75rem 1rem",
+          border: "2px solid #b45309",
+          borderRadius: "0.5rem",
+          background: "#fffbeb",
+          color: "#78350f",
+          fontWeight: 600,
+        }}
+      >
+        <strong>{FRESHNESS_UNKNOWN_COPY.label}</strong>
+        <p style={{ margin: "0.25rem 0 0", fontWeight: 400 }}>
+          {FRESHNESS_UNKNOWN_COPY.detail}
+        </p>
+      </div>
     </>
   );
 }

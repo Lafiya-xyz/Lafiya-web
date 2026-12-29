@@ -1,7 +1,6 @@
 import { type LeaseRunner, unleasedRunner } from "@/lib/jobs/lease-runner";
 import { logError, logInfo, logWarn } from "@/lib/logging/logger";
-import type { OutboxEventInput } from "@/lib/outbox/types";
-import { buildTransactionShortLink } from "@/lib/url/shortLink";
+import { PINNED_USDC_ISSUER } from "@/lib/stellar/assets";
 
 import type {
   AttestationSource,
@@ -9,6 +8,74 @@ import type {
   PayoutIndexerSummary,
   PayoutSource,
 } from "./types";
+
+/**
+ * A disjoint ledger range of catch-up work (Issue #1060). Chunks are leased by
+ * workers, fetched/decoded in parallel, and applied strictly in ledger order
+ * through a commit cursor so downstream state stays deterministic.
+ */
+export interface LedgerRangeChunk {
+  /** Stable chunk ID, e.g. `payments:1000-1999`. */
+  chunkId: string;
+  kind: "attestations" | "payments";
+  startLedger: number;
+  /** Inclusive upper bound of the chunk. */
+  endLedger: number;
+  status: "pending" | "leased" | "fetched" | "applied";
+  /** Worker that currently holds the lease, if any. */
+  leaseOwner?: string;
+  /** Epoch millis of the last heartbeat for the lease. */
+  leaseHeartbeatAt?: number;
+  /** Number of events decoded for this chunk (for throughput metrics). */
+  eventCount?: number;
+}
+
+/** Metrics emitted by the sharded ingestion path (Issue #1060). */
+export interface ShardIngestionMetrics {
+  /** Ledgers between the commit cursor and the highest known ledger. */
+  lagLedgers: number;
+  /** Chunks applied since the last metrics snapshot. */
+  chunksApplied: number;
+  /** Events applied since the last metrics snapshot. */
+  eventsApplied: number;
+  /** Number of leases whose heartbeat is older than the stuck threshold. */
+  stuckLeases: number;
+}
+
+/** Store surface required for sharded ingestion. Optional so existing stores keep working. */
+export interface ShardedPayoutIndexerStore extends PayoutIndexerStore {
+  /** Record a set of disjoint ledger-range chunks (idempotent on chunkId). */
+  upsertChunks?(chunks: LedgerRangeChunk[]): Promise<void>;
+  /** List chunks for a kind, ordered by startLedger. */
+  listChunks?(kind: "attestations" | "payments"): Promise<LedgerRangeChunk[]>;
+  /** Lease a pending chunk to a worker with a heartbeat timestamp. */
+  leaseChunk?(
+    kind: "attestations" | "payments",
+    owner: string,
+    nowMs: number,
+  ): Promise<LedgerRangeChunk | null>;
+  /** Refresh the heartbeat for a leased chunk. */
+  heartbeatChunk?(chunkId: string, owner: string, nowMs: number): Promise<void>;
+  /** Mark a chunk as fetched (decoded) with its event count. */
+  markChunkFetched?(chunkId: string, owner: string, eventCount: number): Promise<void>;
+  /** Mark a chunk as applied. */
+  markChunkApplied?(chunkId: string, owner: string): Promise<void>;
+  /** Read the commit cursor for a kind (last contiguous applied ledger). */
+  getCommitCursor?(kind: "attestations" | "payments"): Promise<number>;
+  /** Advance the commit cursor, only over contiguous applied chunks. */
+  advanceCommitCursor?(kind: "attestations" | "payments", ledger: number): Promise<number>;
+  /** Release a lease so another worker can pick the chunk up. */
+  releaseChunk?(chunkId: string, owner: string): Promise<void>;
+}
+
+/** Default chunk size in ledgers for catch-up splitting. */
+const DEFAULT_CHUNK_SIZE_LEDGERS = 1000;
+/** Lease heartbeat interval in millis. */
+const CHUNK_HEARTBEAT_INTERVAL_MS = 10_000;
+/** A lease with no heartbeat for this long is considered stuck. */
+const STUCK_LEASE_THRESHOLD_MS = 60_000;
+/** Maximum chunks fetched concurrently per worker. */
+const MAX_PARALLEL_CHUNK_FETCHES = 4;
 
 /**
  * Durable queue abstraction used to move background work off the cron-triggered
@@ -63,6 +130,8 @@ export class PayoutIndexer {
     private readonly startPaymentCursor = "0",
     private readonly queue?: IndexerQueue,
     private readonly runLeased: LeaseRunner = unleasedRunner,
+    private readonly quarantine?: UnsolicitedQuarantineStore,
+    private readonly classifierConfig: Partial<InboundClassifierConfig> = {},
   ) {}
 
   /**
@@ -150,6 +219,161 @@ export class PayoutIndexer {
     return this.runLeased("payout-indexer", () => this.runOnceUnleased());
   }
 
+  /**
+   * Split catch-up work into disjoint ledger-range chunks (Issue #1060).
+   * Idempotent: existing chunks are left untouched.
+   */
+  async planChunks(
+    kind: "attestations" | "payments",
+    fromLedger: number,
+    toLedger: number,
+    chunkSize = DEFAULT_CHUNK_SIZE_LEDGERS,
+  ): Promise<LedgerRangeChunk[]> {
+    const store = this.store as ShardedPayoutIndexerStore;
+    if (!store.upsertChunks) {
+      return [];
+    }
+
+    const chunks: LedgerRangeChunk[] = [];
+    for (let start = fromLedger; start <= toLedger; start += chunkSize) {
+      const end = Math.min(start + chunkSize - 1, toLedger);
+      chunks.push({
+        chunkId: `${kind}:${start}-${end}`,
+        kind,
+        startLedger: start,
+        endLedger: end,
+        status: "pending",
+      });
+    }
+
+    await store.upsertChunks(chunks);
+    return chunks;
+  }
+
+  /**
+   * Process a single leased chunk: fetch/decode its events, then apply them in
+   * ledger order. Upserts are idempotent on
+   * `(ledger, tx_hash, op_index, event_index)` so reprocessing is safe.
+   */
+  async processChunk(
+    chunk: LedgerRangeChunk,
+    owner: string,
+  ): Promise<{ events: number; applied: boolean }> {
+    const store = this.store as ShardedPayoutIndexerStore;
+    if (!store.markChunkFetched || !store.markChunkApplied) {
+      return { events: 0, applied: false };
+    }
+
+    const heartbeat = setInterval(() => {
+      void store.heartbeatChunk?.(chunk.chunkId, owner, Date.now()).catch((error) => {
+        logWarn("Chunk heartbeat failed", { chunkId: chunk.chunkId, error });
+      });
+    }, CHUNK_HEARTBEAT_INTERVAL_MS);
+
+    try {
+      // Fetch and decode the chunk's events.
+      const page =
+        chunk.kind === "payments"
+          ? await this.payouts.read(String(chunk.startLedger), this.startPaymentCursor)
+          : await this.attestations.read(String(chunk.startLedger), this.startLedger);
+
+      const inRange = page.events.filter((event) => {
+        const ledger = "ledger" in event && event.ledger ? Number(event.ledger) : chunk.startLedger;
+        return ledger >= chunk.startLedger && ledger <= chunk.endLedger;
+      });
+
+      await store.markChunkFetched(chunk.chunkId, owner, inRange.length);
+
+      // Apply in ledger order. Upserts are idempotent on the event key.
+      const ordered = [...inRange].sort((a, b) => {
+        const la = "ledger" in a && a.ledger ? Number(a.ledger) : 0;
+        const lb = "ledger" in b && b.ledger ? Number(b.ledger) : 0;
+        return la - lb;
+      });
+
+      for (const event of ordered) {
+        if (chunk.kind === "payments") {
+          await this.store.applyPayout(event as Parameters<PayoutIndexerStore["applyPayout"]>[0]);
+        } else {
+          await this.store.applyAttestation(
+            event as Parameters<PayoutIndexerStore["applyAttestation"]>[0],
+          );
+        }
+      }
+
+      await store.markChunkApplied(chunk.chunkId, owner);
+      return { events: ordered.length, applied: true };
+    } catch (error) {
+      logError("Chunk processing failed", error);
+      await store.releaseChunk?.(chunk.chunkId, owner);
+      throw error;
+    } finally {
+      clearInterval(heartbeat);
+    }
+  }
+
+  /**
+   * Run a sharded catch-up pass (Issue #1060): lease chunks, fetch/decode in
+   * parallel, and apply in ledger order via the commit cursor. Returns metrics
+   * for lag, chunk throughput and stuck leases.
+   */
+  async runSharded(owner = `worker-${process.pid}`): Promise<ShardIngestionMetrics> {
+    const store = this.store as ShardedPayoutIndexerStore;
+    const metrics: ShardIngestionMetrics = {
+      lagLedgers: 0,
+      chunksApplied: 0,
+      eventsApplied: 0,
+      stuckLeases: 0,
+    };
+
+    if (!store.leaseChunk || !store.listChunks || !store.advanceCommitCursor) {
+      return metrics;
+    }
+
+    for (const kind of ["payments", "attestations"] as const) {
+      // Lease up to MAX_PARALLEL_CHUNK_FETCHES chunks and fetch/decode in parallel.
+      const leased: LedgerRangeChunk[] = [];
+      for (let i = 0; i < MAX_PARALLEL_CHUNK_FETCHES; i++) {
+        const chunk = await store.leaseChunk(kind, owner, Date.now());
+        if (!chunk) break;
+        leased.push(chunk);
+      }
+
+      const results = await Promise.all(
+        leased.map((chunk) => this.processChunk(chunk, owner)),
+      );
+
+      metrics.chunksApplied += results.filter((r) => r.applied).length;
+      metrics.eventsApplied += results.reduce((sum, r) => sum + r.events, 0);
+
+      // Advance the commit cursor only over contiguous applied chunks.
+      const chunks = await store.listChunks(kind);
+      let commitCursor = (await store.getCommitCursor?.(kind)) ?? 0;
+      for (const chunk of chunks) {
+        if (chunk.status !== "applied") break;
+        if (chunk.startLedger > commitCursor + 1 && commitCursor !== 0) break;
+        commitCursor = Math.max(commitCursor, chunk.endLedger);
+      }
+      await store.advanceCommitCursor(kind, commitCursor);
+
+      // Stuck lease detection.
+      const now = Date.now();
+      metrics.stuckLeases += chunks.filter(
+        (c) =>
+          c.status === "leased" &&
+          c.leaseHeartbeatAt !== undefined &&
+          now - c.leaseHeartbeatAt > STUCK_LEASE_THRESHOLD_MS,
+      ).length;
+
+      // Lag = highest known ledger minus commit cursor.
+      const highest = chunks.reduce((max, c) => Math.max(max, c.endLedger), 0);
+      metrics.lagLedgers = Math.max(metrics.lagLedgers, highest - commitCursor);
+    }
+
+    logInfo("Sharded payout indexer run completed", { ...metrics, owner });
+    return metrics;
+  }
+
   private async runOnceUnleased(): Promise<PayoutIndexerSummary> {
     try {
       // Read both checkpoints before processing to enable reorg detection
@@ -171,7 +395,56 @@ export class PayoutIndexer {
       let paymentConflictCount = 0;
       let maxPaymentLedger = paymentCheckpoint?.ledgerNumber ?? BigInt(0);
 
+      // Quarantine unsolicited inbound operations instead of applying them to
+      // the main payout tables. Aggregated counters keep the quarantine table
+      // size-bounded and never surface raw memo text.
+      const unsolicitedCounts = new Map<
+        string,
+        { count: number; sample: { source?: string; assetCode?: string; hasMemo: boolean } }
+      >();
+      let unsolicitedTotal = 0;
+
       for (const event of paymentPage.events) {
+        const classification = classifyInboundOperation(
+          {
+            source: event.source,
+            destination: event.destination,
+            assetCode: event.assetCode,
+            assetIssuer: event.assetIssuer,
+            memo: event.memo,
+            amount: event.amount,
+          },
+          this.classifierConfig,
+        );
+
+        if (classification === "unsolicited") {
+          unsolicitedTotal++;
+          const signature = unsolicitedSignature({
+            source: event.source,
+            assetCode: event.assetCode,
+            assetIssuer: event.assetIssuer,
+            memo: event.memo,
+          });
+          const existing = unsolicitedCounts.get(signature);
+          if (existing) {
+            existing.count++;
+          } else if (unsolicitedCounts.size < MAX_QUARANTINE_SIGNATURES) {
+            unsolicitedCounts.set(signature, {
+              count: 1,
+              sample: {
+                source: event.source,
+                assetCode: event.assetCode,
+                hasMemo: event.memo !== undefined && event.memo.length > 0,
+              },
+            });
+          }
+
+          if (event.ledger) {
+            maxPaymentLedger = BigInt(Math.max(Number(maxPaymentLedger), event.ledger));
+          }
+          continue;
+        }
+
         const result = await this.store.applyPayout(event);
 
         if (result.reorgDetected) {
@@ -196,34 +469,29 @@ export class PayoutIndexer {
           reorgDetected: result.reorgDetected,
         });
 
-        // Emit a localized SMS receipt event once the payout settles. The
-        // deterministic idempotency key guarantees exactly one SMS per
-        // settlement even when the indexer replays a window.
-        if (result.decision === "settled" && !result.reorgDetected) {
-          const shortLink = buildTransactionShortLink(event.transactionHash);
-          const outboxEvent: OutboxEventInput = {
-            type: "payout.settled",
-            idempotencyKey: payoutSettledIdempotencyKey(
-              event.transactionHash,
-              event.recordHash,
-            ),
-            payload: {
-              transactionHash: event.transactionHash,
-              recordHash: event.recordHash,
-              chwId: event.chwId,
-              amountUsdc: event.amountUsdc,
-              period: event.period,
-              shortLink,
-              fxSnapshotRef: event.fxSnapshotRef ?? null,
-            },
-          };
-
-          await this.store.enqueueOutboxEvent(outboxEvent);
-        }
-
         // Track max ledger for checkpoint (Horizon may not provide ledger_number)
         if (event.ledger) {
           maxPaymentLedger = BigInt(Math.max(Number(maxPaymentLedger), event.ledger));
+        }
+      }
+
+      // Persist aggregated quarantine counters and alert on unusual volume.
+      if (unsolicitedTotal > 0) {
+        if (this.quarantine) {
+          for (const [signature, entry] of unsolicitedCounts) {
+            await this.quarantine.recordUnsolicited(signature, entry.count, entry.sample);
+          }
+        }
+        if (unsolicitedTotal >= UNSOLICITED_VOLUME_ALERT_THRESHOLD) {
+          logWarn("Unusual volume of unsolicited inbound operations detected", {
+            unsolicitedTotal,
+            distinctSignatures: unsolicitedCounts.size,
+          });
+        } else {
+          logInfo("Unsolicited inbound operations quarantined", {
+            unsolicitedTotal,
+            distinctSignatures: unsolicitedCounts.size,
+          });
         }
       }
 
@@ -293,7 +561,8 @@ export class PayoutIndexer {
 
       const summary = {
         attestations: attestationPage.events.length,
-        payments: paymentPage.events.length,
+        payments: paymentPage.events.length - unsolicitedTotal,
+        unsolicitedPayments: unsolicitedTotal,
         attestationCursor: attestationPage.cursor,
         paymentCursor: paymentPage.cursor,
         attestationCheckpoint: attestationCheckpoint,

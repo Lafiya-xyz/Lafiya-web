@@ -1,0 +1,95 @@
+{
+  "$comment": "Single source for the processor/recipient register (issue #1049). Read by scripts/generate-ropa.mjs (ROPA section) and lib/privacy/data-map.ts (patient-facing map). Every entry needs a plain-language `plain` string for every locale in lib/i18n/locales.ts UI_LOCALES. `gate` decides when a flow applies to a given patient: 'always', 'channel' (a notification channel is active for the patient), 'consent' (latest consent event for a purpose is 'acknowledged') or 'active_shares' (the patient has an unexpired, unrevoked card share).",
+  "processors": [
+    {
+      "id": "sms_provider",
+      "recipient": "SMS provider (Termii, with Twilio as backup)",
+      "kind": "processor",
+      "categories": ["phone_number", "notification_text"],
+      "purpose": "sms_notifications",
+      "basis": "contract",
+      "retention": "delivery_records",
+      "gate": { "kind": "channel", "channel": "sms" },
+      "settings_href": "/profile#notification-preferences-heading",
+      "plain": {
+        "en-NG": "Sends your account and security text messages to your phone.",
+        "pcm": "E dey send your account and security text messages go your phone.",
+        "ha-NG": "Yana aika maka saƙonnin SMS na asusunka da na tsaro zuwa wayarka.",
+        "yo-NG": "Ó ń fi àwọn ìfiránṣẹ́ SMS nípa àkọọ́lẹ̀ àti ààbò rẹ̀ ránṣẹ́ sí fóònù rẹ.",
+        "ig-NG": "Na-ezigara ozi SMS banyere akaụntụ gị na nchekwa gị na ekwentị gị."
+      }
+    },
+    {
+      "id": "email_provider",
+      "recipient": "Email provider",
+      "kind": "processor",
+      "categories": ["email_address", "notification_text"],
+      "purpose": "email_notifications",
+      "basis": "contract",
+      "retention": "delivery_records",
+      "gate": { "kind": "channel", "channel": "email" },
+      "settings_href": "/profile#notification-preferences-heading",
+      "plain": {
+        "en-NG": "Sends your account updates to your email address.",
+        "pcm": "E dey send your account updates go your email address.",
+        "ha-NG": "Yana aika sabuntawar asusunka zuwa adireshin imel ɗinka.",
+        "yo-NG": "Ó ń fi àwọn ìmúdójúiwọ̀n àkọọ́lẹ̀ rẹ ránṣẹ́ sí àdírẹ́sì ímẹ́lì rẹ.",
+        "ig-NG": "Na-ezigara mmelite akaụntụ gị na adreesị email gị."
+      }
+    },
+    {
+      "id": "stellar_network",
+      "recipient": "Stellar network (record fingerprints only)",
+      "kind": "processor",
+      "categories": ["record_fingerprint"],
+      "purpose": "record_attestation",
+      "basis": "consent",
+      "retention": "public_ledger",
+      "gate": { "kind": "always" },
+      "settings_href": "/profile",
+      "plain": {
+        "en-NG": "Stores a one-way fingerprint of your record to prove it is genuine. Your health details are never sent to Stellar.",
+        "pcm": "E dey keep one-way fingerprint of your record to prove say e genuine. Your health details no dey go Stellar at all.",
+        "ha-NG": "Yana adana sawun hoton rikodin ka ɗaya kawai don tabbatar da sahihancinsa. Ba a aika bayanan lafiyarka zuwa Stellar ba.",
+        "yo-NG": "Ó ń tọ́jú àmì ìka kan-ṣoṣo ti ìwé rẹ láti fi hàn pé ó jẹ́ òótọ́. A kò fi ìsọfúnni ìlera rẹ ránṣẹ́ sí Stellar.",
+        "ig-NG": "Na-echekwa akara aka nke ihe edemede gị iji gosi na ọ bụ eziokwu. A naghị ezipụ nkọwa ahụike gị na Stellar."
+      }
+    },
+    {
+      "id": "responders_card_share",
+      "recipient": "Responders with your card share link",
+      "kind": "recipient",
+      "categories": ["fields_you_allowed"],
+      "purpose": "emergency_care",
+      "basis": "consent",
+      "retention": "share_expiry",
+      "gate": { "kind": "active_shares" },
+      "settings_href": "/profile#privacy-controls-heading",
+      "plain": {
+        "en-NG": "Anyone holding a share link you created can see the fields you chose, until the link expires or you revoke it.",
+        "pcm": "Anybody wey get share link wey you create fit see the fields wey you choose, until the link expire or you cancel am.",
+        "ha-NG": "Duk wanda ke riƙe hanyar rabawa da ka ƙirƙira zai iya ganin filayen da ka zaɓa, har sai hanyar ta ƙare ko ka soke ta.",
+        "yo-NG": "Ẹnikẹ́ni tó ní ọ̀nà ìpínpín tí o ṣẹ̀dá lè rí àwọn pápá tí o yàn, títí ọ̀nà náà yóò fi parí tàbí o fagilé e.",
+        "ig-NG": "Onye ọ bụla nwere njikọ nkesa gị kere ike ịhụ ubi ndị ị họrọ, ruo mgbe njikọ ahụ gwụrụ ma ọ bụ ị kagbuo ya."
+      }
+    },
+    {
+      "id": "offline_cache_responder_devices",
+      "recipient": "Responder devices that cache emergency fields",
+      "kind": "recipient",
+      "categories": ["fields_you_allowed"],
+      "purpose": "offline_caching",
+      "basis": "consent",
+      "retention": "device_cache",
+      "gate": { "kind": "consent", "purpose": "offline_caching" },
+      "settings_href": "/profile#privacy-controls-heading",
+      "plain": {
+        "en-NG": "Responder phones may keep a copy of your emergency fields so they work without internet. You can withdraw this at any time.",
+        "pcm": "Responder phones fit keep copy of your emergency fields make dem work without internet. You fit withdraw dis one anytime.",
+        "ha-NG": "Wayoyin masu amsa na iya ajiye kwafin filayen gaggawarka don su yi aiki ba tare da intanet ba. Zaka iya janye wannan a kowane lokaci.",
+        "yo-NG": "Àwọn fóònù olùdáhùn lè tọ́jú ẹ̀dà àwọn pápá pajawiri rẹ kí wọ́n lè ṣiṣẹ́ láìsí íńtánẹ́ẹ̀tì. O lè fagilé èyí nígbàkúgbà.",
+        "ig-NG": "Ekwentị ndị na-aza ajụjụ nwere ike ichekwa ọdịdị nke ubi ihe mberede gị ka ha rụọ ọrụ na-enweghị intaneti. Ị nwere ike iwepụ nke a oge ọ bụla."
+      }
+    }
+  ]
+}

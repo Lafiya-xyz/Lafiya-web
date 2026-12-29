@@ -7,6 +7,7 @@ import {
   CARD_PDF_MAX_BYTES,
   CARD_PDF_TITLE,
   cardBlocks,
+  largePrintBlocks,
   type PrintableCard,
 } from "./accessible-card";
 import { checkPdfUa, readingOrder } from "./pdfua-check";
@@ -25,6 +26,18 @@ const card: PrintableCard = {
   language: "Igbo",
 };
 const url = "https://lafiya.xyz/card/abc123";
+
+describe("withheld special-category fields in the card PDF (issue #1043)", () => {
+  it("prints a withheld list as withheld, never as 'None recorded' or values", () => {
+    const text = JSON.stringify(
+      cardBlocks({ ...card, medications: null, chronic_conditions: null }, url),
+    );
+    expect(text).toContain("Not included on this copy");
+    expect(text).not.toContain("Metformin");
+    expect(text).not.toContain("Type 2 diabetes");
+    expect(text).not.toContain("None recorded");
+  });
+});
 
 describe("accessible card PDF", () => {
   const pdf = buildCardPdf(card, url, "123456");
@@ -49,6 +62,12 @@ describe("accessible card PDF", () => {
     const order = readingOrder(pdf);
     expect(order[0]).toBe("H1");
     expect(order).toContain("Figure");
+  });
+
+  it("shows the same section headings in the same order in both renditions", () => {
+    const headings = (blocks: ReturnType<typeof cardBlocks>) =>
+      blocks.filter((b) => b.tag === "H2").map((b) => ("text" in b ? b.text : ""));
+    expect(headings(largePrintBlocks(card))).toEqual(headings(cardBlocks(card, url)));
   });
 
   it("keeps the patient name out of document metadata", () => {

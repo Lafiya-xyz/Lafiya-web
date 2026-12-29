@@ -44,6 +44,7 @@ import {
   SIM_SWAP_BLOCK_MESSAGE,
 } from "@/lib/account/sim-swap";
 import { notifySimSwapBlocked } from "@/lib/notifications/routing";
+import { consumeReturnTarget } from "@/lib/url/return-target";
 
 // --- Throttle constants ---
 
@@ -254,5 +255,5 @@ export async function verifyPhoneOtp(
     return { error: "Incorrect code. Please check your SMS and try again." };
   }
 
-  redirect("/profile");
+  redirect(await consumeReturnTarget());
 }

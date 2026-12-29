@@ -3,6 +3,7 @@ import "server-only";
 import { createClient } from "@supabase/supabase-js";
 
 import { serverEnv } from "@/lib/env-server";
+import { DomainError } from "@/lib/errors/domain-error";
 import type { Database } from "@/lib/supabase/types";
 
 import type { OtpVerifier } from "./merge";
@@ -27,7 +28,7 @@ export const supabaseEmailOtp: OtpVerifier = {
       email,
       options: { shouldCreateUser: false },
     });
-    if (error) throw new Error("OTP_SEND_FAILED");
+    if (error) throw new DomainError("OTP_SEND_FAILED");
   },
   async verify(email, code) {
     if (!/^[0-9]{6,10}$/.test(code)) return false;

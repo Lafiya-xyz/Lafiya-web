@@ -2,13 +2,16 @@
 /**
  * scripts/check-adr-template.mjs
  *
- * Verifies that every ADR in docs/ (files matching adr-*.md) contains the
- * required sections. Exits non-zero and prints the missing sections if any
- * ADR does not conform.
+ * Verifies every ADR in docs/adr/ (files named NNNN-slug.md):
+ *   - the front matter is present and valid (status, date, supersedes,
+ *     superseded-by, areas);
+ *   - no two ADRs share a number;
+ *   - supersession links point at real ADRs and are symmetric;
+ *   - the body contains the required sections.
  *
  * Required sections (case-insensitive heading match):
- *   - Status     — e.g. "## Status" or bold "**Status:**" at the top
- *   - Decision   — the core decision and rationale
+ *   - Status       — e.g. "## Status" or bold "**Status:**" / "Status:" line
+ *   - Decision     — the core decision and rationale
  *   - Consequences — trade-offs, limitations, and downstream effects
  *
  * Usage:
@@ -16,22 +19,16 @@
  *
  * Exit codes:
  *   0 — all ADRs conform
- *   1 — one or more ADRs are missing required sections
+ *   1 — one or more ADRs are invalid
  */
 
-import { readFileSync, readdirSync, existsSync } from "node:fs";
-import { join, resolve } from "node:path";
-
-const ROOT = resolve(new URL(".", import.meta.url).pathname, "..");
-const DOCS_DIR = join(ROOT, "docs");
+import { loadAdrs, validateFrontMatter, ADR_DIR } from "./adr-records.mjs";
 
 // Required sections — matched against headings (## Heading) or bold key-value
 // pairs (**Key:** …) at the start of a line (case-insensitive).
 const REQUIRED_SECTIONS = ["status", "decision", "consequences"];
 
-// ─── Helpers ──────────────────────────────────────────────────────────────────
-
-/** Return the set of section names present in the given markdown content. */
+/** Return the set of section names present in the given markdown body. */
 function extractSections(content) {
   const found = new Set();
 
@@ -62,65 +59,44 @@ function sectionPresent(required, found) {
   return false;
 }
 
-// ─── Collect ADR files ────────────────────────────────────────────────────────
-let entries;
-try {
-  entries = readdirSync(DOCS_DIR, { withFileTypes: true });
-} catch {
-  console.error(`✗ Could not read docs/ directory at ${DOCS_DIR}`);
-  process.exit(1);
-}
+const { adrs, problems } = loadAdrs();
 
-const adrFiles = entries
-  .filter(
-    (e) =>
-      e.isFile() &&
-      e.name.toLowerCase().startsWith("adr-") &&
-      e.name.endsWith(".md"),
-  )
-  .map((e) => join(DOCS_DIR, e.name))
-  .sort();
-
-if (adrFiles.length === 0) {
-  console.log("⚠ No ADR files found in docs/.");
+if (adrs.length === 0 && problems.length === 0) {
+  console.log(`⚠ No ADR files found in ${ADR_DIR}.`);
   process.exit(0);
 }
 
-// ─── Check each ADR ───────────────────────────────────────────────────────────
-let failed = false;
-const results = [];
+const errors = [...problems, ...validateFrontMatter(adrs)];
+const sectionFailures = [];
 
-for (const file of adrFiles) {
-  const content = readFileSync(file, "utf8");
-  const found = extractSections(content);
+for (const adr of adrs) {
+  const found = extractSections(adr.body);
   const missing = REQUIRED_SECTIONS.filter((r) => !sectionPresent(r, found));
-  results.push({ file, missing });
-  if (missing.length > 0) failed = true;
+  if (missing.length > 0) sectionFailures.push({ name: adr.name, missing });
 }
 
 // ─── Report ───────────────────────────────────────────────────────────────────
-const label = `── ADR template check (${adrFiles.length} file${adrFiles.length === 1 ? "" : "s"})`;
+const label = `── ADR template check (${adrs.length} file${adrs.length === 1 ? "" : "s"})`;
 console.log(`\n${label} ${"─".repeat(Math.max(0, 60 - label.length))}`);
-console.log(`  Required sections: ${REQUIRED_SECTIONS.join(", ")}\n`);
+console.log(`  Required sections: ${REQUIRED_SECTIONS.join(", ")}`);
+console.log(`  Required front matter: title, status, date, supersedes, superseded-by, areas\n`);
 
-for (const { file, missing } of results) {
-  const relFile = file.replace(ROOT + "/", "");
-  if (missing.length === 0) {
-    console.log(`  ✓ ${relFile}`);
-  } else {
-    console.error(`  ✗ ${relFile}`);
-    for (const section of missing) {
-      console.error(`      Missing: "${section}"`);
-    }
-  }
+for (const adr of adrs) {
+  const failed = errors.some((e) => e.includes(`docs/adr/${adr.name}`)) ||
+    sectionFailures.some((f) => f.name === adr.name);
+  console.log(`  ${failed ? "✗" : "✓"} docs/adr/${adr.name}`);
+}
+for (const error of errors) console.error(`      ${error}`);
+for (const { name, missing } of sectionFailures) {
+  for (const section of missing) console.error(`      docs/adr/${name}: missing "${section}"`);
 }
 
 console.log("");
 
-if (failed) {
+if (errors.length > 0 || sectionFailures.length > 0) {
   console.error(
-    "✗ One or more ADRs are missing required sections.\n" +
-    "  Add the missing sections before merging. See CONTRIBUTING.md for the ADR template.\n",
+    "✗ One or more ADRs are invalid.\n" +
+      "  Fix the front matter or add the missing sections before merging. See docs/adr/README.md.\n",
   );
   process.exit(1);
 } else {

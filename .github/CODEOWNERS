@@ -1,0 +1,7 @@
+# Security review is required for any change to the Postgres privilege snapshot
+# and the script that generates and enforces it (issue #1040).
+#
+# TODO: replace the placeholder team below with the real security review team
+# handle before merging; GitHub ignores CODEOWNERS entries it cannot resolve.
+/supabase/privileges.snapshot.yaml @REPLACE-WITH-SECURITY-REVIEW-TEAM
+/scripts/privilege-matrix.mjs @REPLACE-WITH-SECURITY-REVIEW-TEAM

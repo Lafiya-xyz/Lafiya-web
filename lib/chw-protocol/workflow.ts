@@ -177,6 +177,23 @@ export interface VerificationWorkflowInput {
   };
 }
 
+/**
+ * Per-step durable record. `attempt` is the generation counter that makes the
+ * activity idempotency key unique per attempt; `intent` is written *before* the
+ * side effect and `completed` *after* it, so a crash at any point is
+ * recoverable: an `intent` without `completed` is an uncertain step that must
+ * be compensated (never reported as complete).
+ */
+export interface VerificationStepRecord {
+  step: VerificationWorkflowStep;
+  attempt: number;
+  intent: boolean;
+  completed: boolean;
+  compensated: boolean;
+}
+
+export type VerificationWorkflowPhase = "running" | "compensating" | "compensated";
+
 export interface VerificationWorkflowState {
   requestId: string;
   status: VerificationRequestStatus;
@@ -185,6 +202,12 @@ export interface VerificationWorkflowState {
   completedSteps: VerificationWorkflowStep[];
   /** Steps that were compensated after an abort. */
   compensatedSteps: VerificationWorkflowStep[];
+  /** Durable per-step records (intent/completion/compensation). */
+  steps: Partial<Record<VerificationWorkflowStep, VerificationStepRecord>>;
+  /** Compensation state machine phase. */
+  phase: VerificationWorkflowPhase;
+  /** Last compensation error, kept visible to operators until resolved. */
+  compensationError?: string | null;
 }
 
 export interface VerificationWorkflowDeps {
@@ -192,9 +215,44 @@ export interface VerificationWorkflowDeps {
   loadState: (requestId: string) => Promise<VerificationWorkflowState | null>;
   saveState: (state: VerificationWorkflowState) => Promise<void>;
   /** Applies the side effect for a step (attestation, hold, payout, ...). */
-  runStep: (step: VerificationWorkflowStep, input: VerificationWorkflowInput) => Promise<void>;
+  runStep: (
+    step: VerificationWorkflowStep,
+    input: VerificationWorkflowInput,
+    context: VerificationActivityContext,
+  ) => Promise<void>;
   /** Reverses the side effect for a compensable step. */
-  compensateStep: (step: VerificationWorkflowStep, input: VerificationWorkflowInput) => Promise<void>;
+  compensateStep: (
+    step: VerificationWorkflowStep,
+    input: VerificationWorkflowInput,
+    context: VerificationActivityContext,
+  ) => Promise<void>;
+  /** Publishes workflow outcomes (completed/compensated/failed) to the outbox. */
+  publishOutcome?: (event: VerificationWorkflowOutcome) => Promise<void>;
+  /** Time and randomness are injected so activities are deterministic in tests. */
+  now?: () => Date;
+  random?: () => number;
+}
+
+/** Activity context: time and randomness are always supplied as inputs. */
+export interface VerificationActivityContext {
+  now: Date;
+  random: number;
+}
+
+/** Builds the activity context from injected deps (never reads the clock directly). */
+export function activityContext(deps: VerificationWorkflowDeps): VerificationActivityContext {
+  const now = deps.now ?? (() => new Date());
+  const random = deps.random ?? Math.random;
+  return { now: now(), random: random() };
+}
+
+export interface VerificationWorkflowOutcome {
+  requestId: string;
+  status: VerificationRequestStatus;
+  phase: VerificationWorkflowPhase;
+  completedSteps: VerificationWorkflowStep[];
+  compensatedSteps: VerificationWorkflowStep[];
+  at: string;
 }
 
 function initialState(requestId: string): VerificationWorkflowState {
@@ -204,31 +262,82 @@ function initialState(requestId: string): VerificationWorkflowState {
     settledCount: 0,
     completedSteps: [],
     compensatedSteps: [],
+    steps: {},
+    phase: "running",
+    compensationError: null,
   };
+}
+
+/** Activity-level idempotency key: workflow id + step + attempt generation. */
+export function verificationActivityKey(
+  requestId: string,
+  step: VerificationWorkflowStep,
+  attempt: number,
+  kind: "run" | "compensate" = "run",
+): string {
+  return `verification:${requestId}:${step}:${kind}:${attempt}`;
+}
+
+function stepRecord(
+  state: VerificationWorkflowState,
+  step: VerificationWorkflowStep,
+): VerificationStepRecord {
+  return (
+    state.steps[step] ?? { step, attempt: 0, intent: false, completed: false, compensated: false }
+  );
+}
+
+function withStep(
+  state: VerificationWorkflowState,
+  record: VerificationStepRecord,
+): VerificationWorkflowState {
+  return { ...state, steps: { ...state.steps, [record.step]: record } };
 }
 
 /**
  * Advances the workflow by one step, idempotently. Returns the updated state.
- * If the step already completed (e.g. replay after restart) it is a no-op.
+ *
+ * Ordering guarantees (crash-safe at every boundary):
+ *  1. record intent (attempt generation bumped) and save;
+ *  2. run the side effect under an activity key of (requestId, step, attempt);
+ *  3. record completion and save.
+ * A replay that finds an intent without completion treats the step as
+ * uncertain and does not report it complete.
  */
 export async function advanceVerificationWorkflow(
   input: VerificationWorkflowInput,
   step: VerificationWorkflowStep,
   deps: VerificationWorkflowDeps,
 ): Promise<VerificationWorkflowState> {
-  const state = (await deps.loadState(input.requestId)) ?? initialState(input.requestId);
+  let state = (await deps.loadState(input.requestId)) ?? initialState(input.requestId);
 
-  if (state.completedSteps.includes(step)) return state;
+  const existing = stepRecord(state, step);
+  if (existing.completed) return state;
+  if (existing.compensated) {
+    // Documented rule: a compensated step is never re-run by a resume.
+    throw new ProtocolError("INVALID_INTENT");
+  }
 
   const next = applyVerificationCommand(state.status, step);
   if (next === null) {
     throw new ProtocolError("INVALID_INTENT");
   }
 
+  const attempt = existing.attempt + 1;
+  const intentRecord: VerificationStepRecord = {
+    ...existing,
+    attempt,
+    intent: true,
+    completed: false,
+  };
+  state = withStep(state, intentRecord);
+  await deps.saveState(state);
+
+  const context = activityContext(deps);
   await withIdempotency(
-    { key: `verification:${input.requestId}:${step}`, scope: "chw-verification-workflow" },
+    { key: verificationActivityKey(input.requestId, step, attempt), scope: "chw-verification-workflow" },
     async () => {
-      await deps.runStep(step, input);
+      await deps.runStep(step, input, context);
     },
   );
 
@@ -236,20 +345,55 @@ export async function advanceVerificationWorkflow(
   const violations = checkVerificationInvariants(next, settledCount);
   if (violations.length > 0) throw new ProtocolError("INVALID_INTENT");
 
+  const completedRecord: VerificationStepRecord = { ...intentRecord, completed: true };
   const updated: VerificationWorkflowState = {
-    ...state,
+    ...withStep(state, completedRecord),
     status: next,
     settledCount,
-    completedSteps: [...state.completedSteps, step],
+    completedSteps: state.completedSteps.includes(step)
+      ? state.completedSteps
+      : [...state.completedSteps, step],
   };
   await deps.saveState(updated);
   return updated;
 }
 
 /**
+ * Steps that may have had a side effect applied: completed steps plus any step
+ * with a recorded intent that never completed (uncertain after a crash).
+ */
+function stepsNeedingCompensation(state: VerificationWorkflowState): VerificationWorkflowStep[] {
+  const candidates = new Set<VerificationWorkflowStep>(state.completedSteps);
+  for (const record of Object.values(state.steps)) {
+    if (record && record.intent && !record.compensated) candidates.add(record.step);
+  }
+  return [...candidates]
+    .filter((step) => COMPENSABLE_VERIFICATION_STEPS.includes(step))
+    .filter((step) => !state.compensatedSteps.includes(step))
+    .reverse();
+}
+
+async function publishOutcome(
+  deps: VerificationWorkflowDeps,
+  state: VerificationWorkflowState,
+): Promise<void> {
+  if (!deps.publishOutcome) return;
+  const now = deps.now ?? (() => new Date());
+  await deps.publishOutcome({
+    requestId: state.requestId,
+    status: state.status,
+    phase: state.phase,
+    completedSteps: state.completedSteps,
+    compensatedSteps: state.compensatedSteps,
+    at: now().toISOString(),
+  });
+}
+
+/**
  * Runs the full happy-path workflow, resuming from persisted state so a worker
  * restart mid-flight continues where it left off. On failure, compensable
- * steps are reversed in reverse order before rethrowing.
+ * steps (including uncertain ones) are reversed in reverse order through a
+ * compensating -> compensated state machine before rethrowing.
  */
 export async function runVerificationWorkflow(
   input: VerificationWorkflowInput,
@@ -261,23 +405,65 @@ export async function runVerificationWorkflow(
     for (const step of VERIFICATION_WORKFLOW_STEPS) {
       state = await advanceVerificationWorkflow(input, step, deps);
     }
+    await publishOutcome(deps, state);
     return state;
   } catch (error) {
-    const toCompensate = [...state.completedSteps]
-      .reverse()
-      .filter((step) => COMPENSABLE_VERIFICATION_STEPS.includes(step));
+    const toCompensate = stepsNeedingCompensation(state);
+    if (toCompensate.length === 0) {
+      await publishOutcome(deps, state);
+      throw error;
+    }
+
+    state = { ...state, phase: "compensating", compensationError: null };
+    await deps.saveState(state);
 
     for (const step of toCompensate) {
-      await withIdempotency(
-        { key: `verification:${input.requestId}:${step}:compensate`, scope: "chw-verification-workflow" },
-        async () => {
-          await deps.compensateStep(step, input);
-        },
-      );
-      state = { ...state, compensatedSteps: [...state.compensatedSteps, step] };
+      const record = stepRecord(state, step);
+      const attempt = record.attempt + 1;
+      state = withStep(state, { ...record, attempt, intent: true });
+      await deps.saveState(state);
+
+      try {
+        await withIdempotency(
+          {
+            key: verificationActivityKey(input.requestId, step, attempt, "compensate"),
+            scope: "chw-verification-workflow",
+          },
+          async () => {
+            await deps.compensateStep(step, input);
+          },
+        );
+      } catch (compensationError) {
+        // Keep the failure visible to operators and leave the phase in
+        // `compensating` so a later resume retries the same step.
+        state = {
+          ...state,
+          phase: "compensating",
+          compensationError:
+            compensationError instanceof Error
+              ? compensationError.message
+              : String(compensationError),
+        };
+        await deps.saveState(state);
+        await publishOutcome(deps, state);
+        throw compensationError;
+      }
+
+      state = withStep(state, { ...stepRecord(state, step), completed: false, compensated: true });
+      state = {
+        ...state,
+        compensatedSteps: state.compensatedSteps.includes(step)
+          ? state.compensatedSteps
+          : [...state.compensatedSteps, step],
+        completedSteps: state.completedSteps.filter((s) => s !== step),
+        compensationError: null,
+      };
       await deps.saveState(state);
     }
 
+    state = { ...state, phase: "compensated" };
+    await deps.saveState(state);
+    await publishOutcome(deps, state);
     throw error;
   }
 }

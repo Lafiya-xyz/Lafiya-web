@@ -23,25 +23,34 @@ export async function notifyPatientOfBreakGlassAccess(params: {
   accessId: string;
   patientUserId: string;
 }): Promise<void> {
-  const { accessId } = params;
+  const { accessId, patientUserId } = params;
 
   // No PHI, no field names/values, and no raw identifiers beyond the
   // opaque access id are logged here — see lib/logging/logger.ts's
   // SENSITIVE_KEYS redaction, which would strip patientUserId anyway.
-  logInfo("break_glass_access.notification_stub", { accessId });
+  logInfo("break_glass_access.notification_enqueued", { accessId });
 
   const admin = createAdminClient();
-  const { error } = await admin.rpc("mark_break_glass_patient_notified", {
-    p_access_id: accessId,
-  });
 
-  if (error) {
+  // Enqueue a durable outbox row instead of sending inline. The dispatcher
+  // retries on provider outage, and the handler only calls
+  // mark_break_glass_patient_notified after the provider accepts the send,
+  // so patient_notified_at stays null until a real send succeeds.
+  const { error: enqueueError } = await admin
+    .from("outbox")
+    .insert({
+      aggregate: "break_glass_access",
+      event_type: "patient_notified",
+      payload: { access_id: accessId, patient_user_id: patientUserId },
+    });
+
+  if (enqueueError) {
     // The break-glass access itself already succeeded and is audited; a
-    // failure here means only the notification marker is stale, which is
-    // safe to retry out-of-band and must never fail the clinician's read.
-    logWarn("break_glass_access.notification_marker_failed", {
+    // failure here means only the notification is delayed, which is safe to
+    // retry out-of-band and must never fail the clinician's read.
+    logWarn("break_glass_access.notification_enqueue_failed", {
       accessId,
-      error: error.message,
+      error: enqueueError.message,
     });
   }
 }

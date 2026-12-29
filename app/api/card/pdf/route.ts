@@ -1,8 +1,11 @@
 import { NextResponse } from "next/server";
 import { z } from "zod";
 
+import {
+  SPECIAL_CATEGORY_FIELDS,
+  withSpecialCategoryWithheld,
+} from "@/lib/emergency/special-category";
 import { logError } from "@/lib/logging/logger";
-import { buildCardPdf, buildLargePrintCardPdf } from "@/lib/pdf/accessible-card";
 import { createClient } from "@/lib/supabase/server";
 
 /**
@@ -19,6 +22,12 @@ const requestSchema = z.object({
   cardPin: z
     .string()
     .regex(/^[0-9]{4,10}$/)
+    .optional(),
+  // Issue #1043: special-category fields are printed only when explicitly
+  // enabled for this copy; otherwise they are withheld.
+  specialCategory: z
+    .array(z.enum(SPECIAL_CATEGORY_FIELDS))
+    .max(SPECIAL_CATEGORY_FIELDS.length)
     .optional(),
   card: z.object({
     name: z.string().max(200).nullable(),
@@ -77,8 +86,23 @@ export async function POST(request: Request) {
     );
   }
 
+  // Issue #1030: PDF rendering is CPU-heavy, so it draws on the account's
+  // cost-weighted budget rather than only the per-request limit.
+  const limit = await consumeOperationCost(
+    format === "large-print" ? "card-pdf-large-print" : "card-pdf",
+    user.id,
+  );
+  if (!limit.allowed) {
+    return costBudgetDenied(limit);
+  }
+
   try {
     const { card, cardUrl, cardPin } = parsed.data;
+    // Issue #1072: load the PDF builder lazily so the PDF dependency is only
+    // pulled in when this route is actually invoked.
+    const { buildCardPdf, buildLargePrintCardPdf } = await import(
+      "@/lib/pdf/accessible-card"
+    );
     if (format === "large-print") {
       const pdf = buildLargePrintCardPdf(card);
       return new NextResponse(new Uint8Array(pdf), {

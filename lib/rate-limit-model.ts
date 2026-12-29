@@ -5,6 +5,27 @@
  * seconds of elapsed virtual time so the models stay deterministic.
  */
 
+// ─── Cost-weighted budgets for expensive endpoints (issue #1030) ─────────────
+
+/** Per-account budget, in compute units, per window. */
+export const COST_BUDGET_BURST = 30;
+export const COST_BUDGET_PERIOD_SECONDS = 60;
+
+/**
+ * Compute units charged per request. These are relative estimates, not
+ * measured p95 CPU/memory: re-derive them from a load test before relying on
+ * the absolute share they give each account.
+ */
+export const OPERATION_COST_UNITS = {
+  "card-pdf": 5,
+  "card-pdf-large-print": 5,
+  wallpaper: 3,
+  "wallet-apple": 4,
+  "wallet-google": 4,
+} as const;
+
+export type CostedOperation = keyof typeof OPERATION_COST_UNITS;
+
 export const LOCKOUT_THRESHOLD = 5;
 export const BASE_LOCKOUT_SECONDS = 30;
 export const MAX_LOCKOUT_SECONDS = 900;

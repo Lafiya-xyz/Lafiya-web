@@ -1,0 +1,33 @@
+name: PHI column readers
+
+on:
+  pull_request:
+  schedule:
+    # Weekly unread-PHI-column report (issue #1044).
+    - cron: "0 8 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  phi-readers:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version: 24
+      # Warnings are emitted as GitHub annotations on stdout, so the report
+      # goes to a file and is copied into the job summary afterwards.
+      - name: Report PHI columns with no reader
+        run: node scripts/check-phi-column-readers.mjs --report phi-column-readers.md
+      - name: Publish report to job summary
+        if: hashFiles('phi-column-readers.md') != ''
+        run: cat phi-column-readers.md >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload weekly report
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7
+        with:
+          name: phi-column-readers
+          path: phi-column-readers.md

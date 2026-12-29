@@ -1,5 +1,5 @@
 /**
- * Short-link utilities (issue #627, ADR-004; extended for #1064).
+ * Short-link utilities (issue #627, ADR-0006; extended for #1064).
  *
  * Generates opaque base62 codes (64-bit entropy, 11 characters) for the
  * short-link redirect prototype and manages their persistence.
@@ -105,11 +105,12 @@ export interface PayoutShortLinkTarget {
 export async function upsertPayoutShortLink(
   transactionId: string,
 ): Promise<string | null> {
-  const admin = createAdminClient();
+  // The payout columns are not in the generated schema types yet.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const admin = createAdminClient({ purpose: "payout-short-link" }) as any;
 
   const { data: existing, error: selectError } = await admin
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    .from("short_links" as any)
+    .from("short_links")
     .select("code")
     .eq("payout_transaction_id", transactionId)
     .maybeSingle();
@@ -125,8 +126,7 @@ export async function upsertPayoutShortLink(
 
   const code = generateShortCode();
   const { error } = await admin
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    .from("short_links" as any)
+    .from("short_links")
     .upsert(
       { code, payout_transaction_id: transactionId },
       { onConflict: "payout_transaction_id" },
@@ -153,10 +153,11 @@ export async function resolvePayoutShortLink(
     return null;
   }
 
-  const admin = createAdminClient();
+  // The payout columns are not in the generated schema types yet.
+  // eslint-disable-next-line @typescript-eslint/no-explicit-any
+  const admin = createAdminClient({ purpose: "payout-short-link" }) as any;
   const { data, error } = await admin
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    .from("short_links" as any)
+    .from("short_links")
     .select("payout_transaction_id")
     .eq("code", code)
     .maybeSingle();
@@ -175,8 +176,7 @@ export async function resolvePayoutShortLink(
   }
 
   const { data: tx, error: txError } = await admin
-    // eslint-disable-next-line @typescript-eslint/no-explicit-any
-    .from("payout_transactions" as any)
+    .from("payout_transactions")
     .select("id, amount_usdc, period")
     .eq("id", transactionId)
     .maybeSingle();

@@ -43,7 +43,7 @@ jobs:
         # isolated: --no-save + --package-lock=false means neither package.json
         # nor package-lock.json is written (asserted below).
         run: |
-          npm install --no-save --package-lock=false --legacy-peer-deps \
+          npm install --no-save --package-lock=false \
             next@canary react@canary react-dom@canary eslint-config-next@canary
           echo "NEXT_VERSION=$(node -p "require('next/package.json').version")" >> "$GITHUB_ENV"
           echo "REACT_VERSION=$(node -p "require('react/package.json').version")" >> "$GITHUB_ENV"

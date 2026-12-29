@@ -257,7 +257,7 @@ registerEventCatalogEntry({
 const payoutSettledV1Schema = z.object({
   schema_version: z.literal(1),
   settlement_id: z.string().uuid(),
-  transaction_hash: z.string().regex(/^0x[0-9a-f]{64}$/),
+  transaction_hash: z.string().regex(/^[0-9a-f]{64}$/),
   amount_usdc: z.string().regex(/^\d+(\.\d{1,6})?$/),
   amount_ngn: z.string().regex(/^\d+(\.\d{1,2})?$/),
   fx_snapshot_id: z.string().uuid(),
@@ -312,6 +312,51 @@ registerEventCatalogEntry({
     period_start: "internal",
     period_end: "internal",
     chw_pseudonymous_id: "secret",
+  },
+});
+
+/**
+ * patient_deceased:status_changed (issue #1116)
+ *
+ * Emitted when a deceased-status workflow is initiated or reversed. Carries
+ * only opaque identifiers — never PHI, names, or capability tokens.
+ */
+const patientDeceasedV1Schema = z.object({
+  schema_version: z.literal(1),
+  card_public_id: z.string().min(1),
+  workflow_id: z.string().uuid(),
+  action: z.enum(["initiated", "reversed"]),
+});
+
+export type PatientDeceasedV1 = z.infer<typeof patientDeceasedV1Schema>;
+export type PatientDeceasedPayload = PatientDeceasedV1;
+
+registerOutboxSchema({
+  key: "patient_deceased:status_changed",
+  currentVersion: 1,
+  versions: [{ version: 1, schema: patientDeceasedV1Schema }],
+});
+
+registerEventCatalogEntry({
+  key: "patient_deceased:status_changed",
+  channel: "patient_deceased/status_changed",
+  summary:
+    "Emitted when a deceased-status workflow is initiated or reversed; carries only opaque identifiers.",
+  producer: {
+    id: "deceased-workflow",
+    description: "Deceased-status workflow write path (outbox producer).",
+  },
+  consumers: [
+    {
+      id: "outbox-dispatcher",
+      description: "Delivers the event to downstream handlers.",
+    },
+  ],
+  classification: {
+    schema_version: "public",
+    card_public_id: "internal",
+    workflow_id: "internal",
+    action: "public",
   },
 });
 

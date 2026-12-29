@@ -659,8 +659,8 @@ export function buildOfflineNavigationResponse({
   cachedAt,
   now = Date.now(),
   anchor = null,
-  perf,
-  storage,
+  perf = undefined,
+  storage = undefined,
 }) {
   if (typeof cachedHtml !== "string" || cachedHtml.length === 0) {
     return { html: OFFLINE_FALLBACK_HTML, fromCache: false, freshness: null };
@@ -710,6 +710,17 @@ function extractSourceHtml(html) {
   } catch {
     return null;
   }
+}
+
+// Issue #1043: projection keys of the special-category fields (mirrors
+// SPECIAL_CATEGORY_FIELDS in lib/emergency/special-category.ts). They are
+// dropped at cache admission so no special-category value is ever stored.
+const SPECIAL_CATEGORY_PROJECTION_KEYS = ["medications", "chronicConditions"];
+
+function withoutSpecialCategory(projection) {
+  const out = { ...projection };
+  for (const key of SPECIAL_CATEGORY_PROJECTION_KEYS) out[key] = null;
+  return out;
 }
 
 function validProjection(projection) {
@@ -779,7 +790,7 @@ export async function createOfflineEnvelope(html, cachedAt, options = {}) {
       state: source.trust.state,
       updatedAt: source.trust.updatedAt ?? null,
     },
-    projection: source.projection,
+    projection: withoutSpecialCategory(source.projection),
     cachedAt,
     timeAnchor: anchor,
   };
@@ -828,7 +839,9 @@ export async function validateOfflineEnvelope(envelope, nowIso, options = {}) {
       perf: options.perf,
       wallNow: now,
     });
-    ageMs = elapsed === null ? Infinity : elapsed;
+    // Take the larger of the two ages: a disagreeing clock can only shorten
+    // validity, never extend it.
+    ageMs = elapsed === null ? Infinity : Math.max(elapsed, now - cachedAt);
   } else {
     ageMs = now - cachedAt;
   }
@@ -853,8 +866,13 @@ function escapeHtml(value) {
     .replace(/'/g, "&#039;");
 }
 
-function displayList(value) {
-  if (value === null) return "Withheld by patient";
+// A null list means the value was not stored for offline use (or withheld).
+// Never render that as "None recorded": a responder must check online.
+const OFFLINE_SPECIAL_NOT_STORED =
+  "Not stored offline. Check online for current details.";
+
+function displayList(value, nullText = "Withheld by patient") {
+  if (value === null) return nullText;
   return value.length ? value.map(escapeHtml).join(", ") : "None recorded";
 }
 
@@ -893,11 +911,11 @@ export function renderOfflineEnvelope(envelope, reason = null, options = {}) {
   const bannerCopy = unknown
     ? `<strong>Freshness unknown.</strong> This device's clock could not be trusted, so we can't tell how old this cached card is. Treat allergy, medication, and condition details as possibly out of date and verify with the patient or facility.`
     : `<strong>Cached emergency information.</strong> Cached on ${escapeHtml(displayTime(envelope.cachedAt))}. Current authorization and revocation cannot be checked offline. Record updated: ${escapeHtml(displayTime(envelope.recordUpdatedAt))}. Verification evidence last observed: ${escapeHtml(displayTime(envelope.trust.updatedAt))}.`;
-  return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lafiya — cached emergency card</title><body style="font:16px/1.5 system-ui;margin:0;background:#fff;color:#18181b"><aside role="alert" style="${bannerStyle}">${bannerCopy}</aside><main style="max-width:42rem;margin:auto;padding:1.5rem"><h1>${escapeHtml(p.name ?? "Name withheld")}</h1>${p.age === null ? "" : `<p>${escapeHtml(p.age)} years old</p>`}<h2>Critical emergency information</h2><dl><dt>Blood group</dt><dd>${escapeHtml(p.bloodGroup ?? "Withheld")}</dd><dt>Genotype</dt><dd>${escapeHtml(p.genotype ?? "Withheld")}</dd></dl><h2>Allergies</h2><p>${displayList(p.allergies)}</p><h2>Current medications</h2><p>${displayList(p.medications)}</p><h2>Chronic conditions / implants</h2><p>${displayList(p.chronicConditions)}</p><h2>Emergency contacts</h2><ul>${contacts}</ul>${p.language ? `<h2>Language spoken</h2><p>${escapeHtml(p.language)}</p>` : ""}<p style="font-size:.875rem;color:#52525b">Not a medical device. Not a substitute for professional medical judgment.</p></main></body></html>`;
+  return `<!doctype html><html lang="en"><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>Lafiya — cached emergency card</title><body style="font:16px/1.5 system-ui;margin:0;background:#fff;color:#18181b"><aside role="alert" style="${bannerStyle}">${bannerCopy}</aside><main style="max-width:42rem;margin:auto;padding:1.5rem"><h1>${escapeHtml(p.name ?? "Name withheld")}</h1>${p.age === null ? "" : `<p>${escapeHtml(p.age)} years old</p>`}<h2>Critical emergency information</h2><dl><dt>Blood group</dt><dd>${escapeHtml(p.bloodGroup ?? "Withheld")}</dd><dt>Genotype</dt><dd>${escapeHtml(p.genotype ?? "Withheld")}</dd></dl><h2>Allergies</h2><p>${displayList(p.allergies)}</p><h2>Current medications</h2><p>${displayList(p.medications, OFFLINE_SPECIAL_NOT_STORED)}</p><h2>Chronic conditions / implants</h2><p>${displayList(p.chronicConditions, OFFLINE_SPECIAL_NOT_STORED)}</p><h2>Emergency contacts</h2><ul>${contacts}</ul>${p.language ? `<h2>Language spoken</h2><p>${escapeHtml(p.language)}</p>` : ""}<p style="font-size:.875rem;color:#52525b">Not a medical device. Not a substitute for professional medical judgment.</p></main></body></html>`;
 }
 
 // ---------------------------------------------------------------------------
-// Encryption at rest (issue #630, ADR-004).
+// Encryption at rest (issue #630, ADR-0007).
 //
 // Envelopes are stored AES-256-GCM encrypted under a key derived with
 // HKDF-SHA-256 from the secret segment of the card URL (the capability token

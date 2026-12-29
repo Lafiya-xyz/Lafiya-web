@@ -1,0 +1,87 @@
+{
+  "$comment": "Issue #1082: alert routing as code. Every alert in ops/alerts/catalog.json must route to a service; every service must reference a multi-level escalation policy and a gap-free on-call schedule. Validated by scripts/check-oncall-routing.mjs (npm run oncall:check).",
+  "services": [
+    {
+      "id": "public-card",
+      "owner": "on-call platform",
+      "escalationPolicy": "platform-default",
+      "schedule": "platform-primary"
+    },
+    {
+      "id": "attestation",
+      "owner": "protocol owner",
+      "escalationPolicy": "protocol-default",
+      "schedule": "protocol-primary"
+    },
+    {
+      "id": "payouts",
+      "owner": "payouts owner",
+      "escalationPolicy": "payouts-default",
+      "schedule": "payouts-primary"
+    }
+  ],
+  "escalationPolicies": [
+    {
+      "id": "platform-default",
+      "levels": [
+        { "level": 1, "target": "platform-primary", "afterMinutes": 0 },
+        { "level": 2, "target": "platform-secondary", "afterMinutes": 15 },
+        { "level": 3, "target": "engineering-lead", "afterMinutes": 30 }
+      ]
+    },
+    {
+      "id": "protocol-default",
+      "levels": [
+        { "level": 1, "target": "protocol-primary", "afterMinutes": 0 },
+        { "level": 2, "target": "protocol-secondary", "afterMinutes": 15 },
+        { "level": 3, "target": "protocol-lead", "afterMinutes": 30 }
+      ]
+    },
+    {
+      "id": "payouts-default",
+      "levels": [
+        { "level": 1, "target": "payouts-primary", "afterMinutes": 0 },
+        { "level": 2, "target": "payouts-secondary", "afterMinutes": 15 },
+        { "level": 3, "target": "payouts-lead", "afterMinutes": 30 }
+      ]
+    }
+  ],
+  "schedules": [
+    {
+      "id": "platform-primary",
+      "timezone": "UTC",
+      "rotations": [
+        { "start": "2026-01-05T00:00:00Z", "end": "2026-01-12T00:00:00Z", "responder": "platform-primary-a" },
+        { "start": "2026-01-12T00:00:00Z", "end": "2026-01-19T00:00:00Z", "responder": "platform-primary-b" }
+      ]
+    },
+    {
+      "id": "protocol-primary",
+      "timezone": "UTC",
+      "rotations": [
+        { "start": "2026-01-05T00:00:00Z", "end": "2026-01-12T00:00:00Z", "responder": "protocol-primary-a" },
+        { "start": "2026-01-12T00:00:00Z", "end": "2026-01-19T00:00:00Z", "responder": "protocol-primary-b" }
+      ]
+    },
+    {
+      "id": "payouts-primary",
+      "timezone": "UTC",
+      "rotations": [
+        { "start": "2026-01-05T00:00:00Z", "end": "2026-01-12T00:00:00Z", "responder": "payouts-primary-a" },
+        { "start": "2026-01-12T00:00:00Z", "end": "2026-01-19T00:00:00Z", "responder": "payouts-primary-b" }
+      ]
+    }
+  ],
+  "routes": [
+    { "alert": "public_card_availability", "service": "public-card" },
+    { "alert": "public_card_p95_latency", "service": "public-card" },
+    { "alert": "error_budget_burn_rate", "service": "public-card" },
+    { "alert": "readiness_failure", "service": "public-card" },
+    { "alert": "attestation_decision_freshness", "service": "attestation" },
+    { "alert": "attestation_governance_unapproved_upgrade", "service": "attestation" },
+    { "alert": "attestation_governance_admin_transferred", "service": "attestation" },
+    { "alert": "attestation_governance_contract_paused", "service": "attestation" },
+    { "alert": "attestation_governance_allowlist_changed", "service": "attestation" },
+    { "alert": "payout_reconciliation_mismatch", "service": "payouts" }
+  ]
+}

@@ -24,8 +24,22 @@ import {
   canonicalReportBytes,
   type RawSettlementRecord,
 } from "@/lib/stellar/payout-indexer/funder-report";
+import {
+  buildReconciliationSummary,
+  type ReconciliationSummary,
+} from "@/lib/stellar/payout-indexer/reconciliation";
 import { loadReportSigningKeypair, signReportBytes } from "@/lib/stellar/payout-indexer/report-signing";
 import { requireAdminSession } from "@/lib/auth/admin-session";
+
+async function loadReconciliationSummaryForPeriod(period: string): Promise<ReconciliationSummary> {
+  // Seam for the real query against the normalized anchor transaction table
+  // (keyed on anchor transaction ID + Stellar transaction hash) joined with
+  // payout_obligations/payout_settlements, scoped to the UTC month `period`.
+  // Left unimplemented here (see file header) -- callers wiring this up should
+  // pass the persisted reconciliation breaks for the period into
+  // buildReconciliationSummary.
+  throw new Error(`loadReconciliationSummaryForPeriod not wired to a data source yet (period=${period})`);
+}
 
 async function loadSettlementRecordsForPeriod(period: string): Promise<RawSettlementRecord[]> {
   // Seam for the real query against payout_obligations/payout_settlements,
@@ -53,7 +67,8 @@ export async function GET(request: NextRequest) {
   }
 
   const records = await loadSettlementRecordsForPeriod(period);
-  const report = buildFunderReport(period, records);
+  const reconciliation = await loadReconciliationSummaryForPeriod(period);
+  const report = buildFunderReport(period, records, { reconciliation });
   const canonicalBytes = canonicalReportBytes(report);
 
   const signingSecret = process.env.FUNDER_REPORT_SIGNING_SECRET;
@@ -73,6 +88,7 @@ export async function GET(request: NextRequest) {
     schemaVersion: report.schemaVersion,
     period: report.period,
     generatedAt: report.generatedAt,
+    reconciliation: report.reconciliation,
     signature: signed.signature,
     signerPublicKey: signed.signerPublicKey,
   });

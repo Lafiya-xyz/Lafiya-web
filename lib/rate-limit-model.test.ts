@@ -1,10 +1,34 @@
 import { describe, expect, it } from "vitest";
 
 import {
+  COST_BUDGET_BURST,
   lockoutSeconds,
+  OPERATION_COST_UNITS,
   stepFrequency,
   stepRateLimit,
 } from "./rate-limit-model";
+
+describe("OPERATION_COST_UNITS", () => {
+  it("charges positive integer weights that fit the per-account budget", () => {
+    for (const cost of Object.values(OPERATION_COST_UNITS)) {
+      expect(Number.isInteger(cost)).toBe(true);
+      expect(cost).toBeGreaterThan(0);
+      expect(cost).toBeLessThanOrEqual(COST_BUDGET_BURST);
+    }
+  });
+
+  it("lets a normal journey (one PDF plus one wallet pass) through", () => {
+    expect(
+      OPERATION_COST_UNITS["card-pdf"] + OPERATION_COST_UNITS["wallet-apple"],
+    ).toBeLessThanOrEqual(COST_BUDGET_BURST);
+  });
+
+  it("caps an account at the old wallpaper rate (10 per minute)", () => {
+    expect(10 * OPERATION_COST_UNITS.wallpaper).toBeLessThanOrEqual(
+      COST_BUDGET_BURST,
+    );
+  });
+});
 
 describe("lockoutSeconds", () => {
   it("encodes the documented schedule boundaries", () => {

@@ -38,6 +38,21 @@ export class Singleflight {
 
   constructor(private readonly options: SingleflightOptions) {}
 
+  /**
+   * Drop any in-flight entry for `key` so the next call starts a fresh
+   * upstream request instead of joining a stale one. The dropped leader's
+   * promise still settles for its existing followers, but it can no longer
+   * be joined or repopulate a cache entry.
+   */
+  invalidate(key: string): void {
+    this.flights.delete(key);
+  }
+
+  /** Drop every in-flight entry (global invalidation). */
+  invalidateAll(): void {
+    this.flights.clear();
+  }
+
   do<T>(key: string, fn: () => PromiseLike<T>): Promise<T> {
     const now = Date.now();
     const existing = this.flights.get(key);

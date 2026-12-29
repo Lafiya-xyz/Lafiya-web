@@ -1,0 +1,86 @@
+groups:
+  - name: soroban-storage-rent
+    rules:
+      - alert: SorobanStorageRentBudgetExceeded
+        expr: |
+          sum(
+            increase(soroban_ttl_extension_fee_stroops_total[30d])
+          ) > on() group_left
+          soroban_storage_rent_monthly_budget_stroops
+        for: 1h
+        labels:
+          severity: warning
+          team: platform
+          component: soroban-storage-rent
+          budget_period: 30d
+        annotations:
+          summary: "Soroban storage rent 30-day burn exceeds budget"
+          description: >-
+            30-day TTL-extension spend is {{ $value | humanize }} stroops, which
+            exceeds the configured monthly storage-rent budget of
+            {{ with printf "soroban_storage_rent_monthly_budget_stroops" | query }}{{ . | first | value | humanize }}{{ end }}
+            stroops. Review TTL extension strategy (eager vs. on-read) and the
+            capacity model in docs/capacity-model.md.
+          runbook_url: "https://github.com/Stellar-Index/Stellar-Index/blob/main/docs/capacity-model.md#storage-rent-budget"
+
+      - alert: SorobanStorageRentBudgetCritical
+        expr: |
+          sum(
+            increase(soroban_ttl_extension_fee_stroops_total[30d])
+          ) > on() group_left
+          (soroban_storage_rent_monthly_budget_stroops * 1.5)
+        for: 1h
+        labels:
+          severity: critical
+          team: platform
+          component: soroban-storage-rent
+          budget_period: 30d
+        annotations:
+          summary: "Soroban storage rent 30-day burn exceeds 150% of budget"
+          description: >-
+            30-day TTL-extension spend is {{ $value | humanize }} stroops, more
+            than 150% of the configured monthly storage-rent budget. Escalate to
+            the platform on-call and consider throttling attestation writes or
+            switching to on-read TTL extension.
+          runbook_url: "https://github.com/Stellar-Index/Stellar-Index/blob/main/docs/capacity-model.md#storage-rent-budget"
+
+      - alert: SorobanStorageRentBudgetBurnRateHigh
+        expr: |
+          (
+            sum(rate(soroban_ttl_extension_fee_stroops_total[1h]))
+            /
+            (soroban_storage_rent_monthly_budget_stroops / (30 * 24 * 3600))
+          ) > 2
+        for: 30m
+        labels:
+          severity: warning
+          team: platform
+          component: soroban-storage-rent
+          budget_period: 30d
+        annotations:
+          summary: "Soroban storage rent burn rate is >2x budget pace"
+          description: >-
+            Current TTL-extension fee burn rate is {{ $value | humanize }}x the
+            pace required to stay within the 30-day storage-rent budget. At this
+            rate the budget will be exhausted early; check the actual-vs-forecast
+            dashboard and the capacity model.
+          runbook_url: "https://github.com/Stellar-Index/Stellar-Index/blob/main/docs/capacity-model.md#storage-rent-budget"
+
+      - alert: SorobanStorageRentBudgetMetricMissing
+        expr: |
+          absent(soroban_storage_rent_monthly_budget_stroops)
+        for: 15m
+        labels:
+          severity: warning
+          team: platform
+          component: soroban-storage-rent
+        annotations:
+          summary: "Soroban storage rent budget metric is missing"
+          description: >-
+            The soroban_storage_rent_monthly_budget_stroops metric is not being
+            reported, so storage-rent budget alerts cannot be evaluated. Verify
+            the indexer metrics exporter and budget configuration.
+          runbook_url: "https://github.com/Stellar-Index/Stellar-Index/blob/main/docs/capacity-model.md#storage-rent-budget"
+</｜｜DSML｜｜ parameter>
+</｜｜DSML｜｜ invoke>
+</｜｜DSML｜｜ calls>

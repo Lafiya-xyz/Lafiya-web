@@ -1,0 +1,38 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "type": "object",
+  "required": ["$schema", "contract", "version", "vectors"],
+  "additionalProperties": false,
+  "properties": {
+    "$schema": { "type": "string" },
+    "contract": { "const": "lafiya.crypto-kat" },
+    "version": { "const": 1 },
+    "vectors": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "required": ["name", "primitive", "source"],
+        "properties": {
+          "name": { "type": "string" },
+          "primitive": {
+            "enum": [
+              "sha256",
+              "hmac-sha256",
+              "aes-256-gcm",
+              "argon2id",
+              "ed25519",
+              "base64url",
+              "lafiya-capability-digest",
+              "lafiya-aad"
+            ]
+          },
+          "source": {
+            "type": "string",
+            "description": "Published reference (RFC, FIPS, NIST CAVP) or 'lafiya' for frozen Lafiya formats."
+          }
+        }
+      }
+    }
+  }
+}

@@ -90,7 +90,6 @@ export const MIN_CHECK_CODE_FONT_MM = 1.8;
 export const MIN_CHECK_CODE_GAP_MM = 1;
 /** Reserved height for the print-date line beneath the check code. */
 export const PRINT_DATE_LINE_MM = 2.5;
-=======
 
 const round = (n: number) => Math.round(n * 100) / 100;
 

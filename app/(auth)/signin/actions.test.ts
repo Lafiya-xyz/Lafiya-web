@@ -3,15 +3,22 @@ import { signIn } from "./actions";
 import { clearAllRateLimits } from "@/lib/rate-limit";
 import { redirect } from "next/navigation";
 import { SIGN_IN_TIMING_FLOOR_MS } from "@/lib/security/timing";
+import { encodeReturnTarget } from "@/lib/url/return-target";
 
 // Mock functions hoisted before module imports are processed
-const { mockSignInWithPassword, mockHeaders, mockWithTimingFloor, mockRpc } =
-  vi.hoisted(() => ({
-    mockSignInWithPassword: vi.fn(),
-    mockHeaders: vi.fn(),
-    mockWithTimingFloor: vi.fn(),
-    mockRpc: vi.fn(),
-  }));
+const {
+  mockSignInWithPassword,
+  mockHeaders,
+  mockWithTimingFloor,
+  mockRpc,
+  mockCookieGet,
+} = vi.hoisted(() => ({
+  mockSignInWithPassword: vi.fn(),
+  mockHeaders: vi.fn(),
+  mockWithTimingFloor: vi.fn(),
+  mockRpc: vi.fn(),
+  mockCookieGet: vi.fn(),
+}));
 
 // The real floor is measured by bench/auth-enumeration; here it is recorded
 // but not waited on, so the lockout loops below stay fast.
@@ -38,6 +45,8 @@ vi.mock("next/navigation", () => ({
 // Mock Next.js Headers
 vi.mock("next/headers", () => ({
   headers: mockHeaders,
+  // Issue #1028: the return-target cookie is read on successful sign-in.
+  cookies: async () => ({ get: mockCookieGet }),
 }));
 
 // lib/rate-limit.ts now persists its state in Postgres (see
@@ -147,6 +156,28 @@ describe("signIn server action rate limiting", () => {
     expect(result).toBeUndefined(); // redirect doesn't return anything
     expect(mockSignInWithPassword).toHaveBeenCalledTimes(1);
     expect(redirect).toHaveBeenCalledWith("/profile");
+  });
+
+  it("returns to the originating page from the signed return-target cookie (#1028)", async () => {
+    const key = "r".repeat(32);
+    vi.stubEnv("RETURN_TARGET_SIGNING_KEY", key);
+    mockCookieGet.mockReturnValue({
+      value: encodeReturnTarget(
+        "/profile/security",
+        Math.floor(Date.now() / 1000),
+        key,
+      ),
+    });
+    mockSignInWithPassword.mockResolvedValue({ data: { user: {} }, error: null });
+
+    const formData = new FormData();
+    formData.append("email", "patient@lafiya.com");
+    formData.append("password", "correct-password");
+    await signIn(undefined, formData);
+
+    expect(redirect).toHaveBeenCalledWith("/profile/security");
+    vi.unstubAllEnvs();
+    mockCookieGet.mockReset();
   });
 
   it("handles failed sign-in by returning incorrect email/password error", async () => {

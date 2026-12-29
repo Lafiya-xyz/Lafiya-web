@@ -21,7 +21,19 @@ Thanks for your interest in contributing! This document explains how to get set 
 npm run lint
 npm run typecheck
 npm test
+npm run check:adrs
+npm run adr:index:check
+npm run check:links
 ```
+
+## Architecture decision records
+
+Decisions live in [`docs/adr/`](docs/adr/README.md) as `NNNN-slug.md`, each with a
+unique number and front matter (`status`, `date`, `supersedes`, `superseded-by`,
+`areas`). Start from the index in `docs/adr/README.md`. To change a decision, add a
+new ADR and link it both ways with `supersedes` and `superseded-by`, then run
+`npm run adr:index` to regenerate the index. The old `docs/adr-*.md` paths are
+redirect stubs kept for one release.
 
 ## Task orchestration (Turborepo)
 

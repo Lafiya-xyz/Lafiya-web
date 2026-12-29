@@ -46,6 +46,106 @@ const LONG_TASK_OBSERVER = () => {
   }).observe({ type: "longtask", buffered: true });
 };
 
+// Records Interaction to Next Paint (INP) per interaction type using the
+// Event Timing API. Each interaction is wrapped in a named group so the lab
+// can attribute latency to the scripted action that caused it.
+const INP_OBSERVER = () => {
+  window.__perfLabInteractions = [];
+  window.__perfLabMark = (name) => {
+    window.__perfLabInteractions.push({ name, start: performance.now() });
+  };
+  window.__perfLabEnd = (name) => {
+    const entry = window.__perfLabInteractions.find(
+      (i) => i.name === name && i.end === undefined,
+    );
+    if (entry) entry.end = performance.now();
+  };
+  new PerformanceObserver((list) => {
+    for (const e of list.getEntries()) {
+      if (e.interactionId === undefined || e.interactionId === 0) continue;
+      const active = window.__perfLabInteractions.find(
+        (i) => i.end === undefined && e.startTime >= i.start,
+      );
+      if (!active) continue;
+      active.duration = Math.max(active.duration ?? 0, e.duration);
+    }
+  }).observe({ type: "event", buffered: true, durationThreshold: 16 });
+};
+
+// Scripted profile-editor interactions (issue #1073). Each returns the
+// interaction label used for INP attribution.
+const PROFILE_INTERACTIONS = {
+  async "type-tag-field"(page) {
+    const field = page.locator('[data-testid="profile-tag-input"]').first();
+    await field.waitFor({ state: "visible" });
+    await field.click();
+    await page.evaluate(() => window.__perfLabMark("type-tag-field"));
+    await field.type("a".repeat(40), { delay: 0 });
+    await page.evaluate(() => window.__perfLabEnd("type-tag-field"));
+  },
+  async "add-medication"(page) {
+    const button = page.locator('[data-testid="profile-add-medication"]').first();
+    await button.waitFor({ state: "visible" });
+    await page.evaluate(() => window.__perfLabMark("add-medication"));
+    await button.click();
+    await page.evaluate(() => window.__perfLabEnd("add-medication"));
+  },
+  async "reorder-contacts"(page) {
+    const handle = page.locator('[data-testid="profile-contact-handle"]').first();
+    await handle.waitFor({ state: "visible" });
+    await page.evaluate(() => window.__perfLabMark("reorder-contacts"));
+    const box = await handle.boundingBox();
+    if (box) {
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+      await page.mouse.down();
+      await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2 + 80, {
+        steps: 8,
+      });
+      await page.mouse.up();
+    }
+    await page.evaluate(() => window.__perfLabEnd("reorder-contacts"));
+  },
+};
+
+async function measureInteractions(browser, scenario, name, run) {
+  const context = await browser.newContext({
+    viewport: device.viewport,
+    deviceScaleFactor: device.deviceScaleFactor,
+    isMobile: true,
+    hasTouch: true,
+  });
+  const page = await context.newPage();
+  const cdp = await context.newCDPSession(page);
+  const url = new URL(scenario.path, BASE_URL).toString();
+
+  await page.addInitScript(INP_OBSERVER);
+  await cdp.send("Performance.enable");
+  await cdp.send("Emulation.setCPUThrottlingRate", {
+    rate: device.cpuSlowdown,
+  });
+
+  const tracePath = join(OUT, `${name}-inp-run${run}.trace.json`);
+  await browser.startTracing(page, { path: tracePath, screenshots: false });
+  await page.goto(url, { waitUntil: "load" });
+  await page.waitForTimeout(1_000);
+
+  for (const [label, runInteraction] of Object.entries(PROFILE_INTERACTIONS)) {
+    await runInteraction(page);
+    await page.waitForTimeout(200);
+  }
+  await browser.stopTracing();
+
+  const interactions = await page.evaluate(() => window.__perfLabInteractions);
+  await context.close();
+
+  const inp = {};
+  for (const { name: label, duration } of interactions) {
+    if (duration === undefined) continue;
+    inp[label] = Math.max(inp[label] ?? 0, Math.round(duration));
+  }
+  return { inp, trace: tracePath };
+}
+
 async function measure(browser, scenario, name, run) {
   const context = await browser.newContext({
     viewport: device.viewport,
@@ -145,6 +245,32 @@ async function main() {
       }
       results[name].traces = runs.map((r) => r.trace);
     }
+
+    // Scripted profile-editor INP measurements (issue #1073).
+    const inpScenario = config.inpScenario;
+    if (inpScenario) {
+      const runs = [];
+      for (let i = 1; i <= config.runs; i++)
+        runs.push(await measureInteractions(browser, inpScenario, "profile-inp", i));
+      results["profile-inp"] = {};
+      for (const [label, budget] of Object.entries(inpScenario.budgets)) {
+        const values = runs.map((r) => r.inp[label] ?? 0);
+        const value = median(values);
+        const limit = budget.max * (1 + margin);
+        const cv = coefficientOfVariation(values);
+        const ok = value <= limit;
+        failed ||= !ok;
+        results["profile-inp"][`inp:${label}`] = {
+          median: value,
+          budget: budget.max,
+          limit,
+          cv: Number(cv.toFixed(3)),
+          runs: values,
+          ok,
+        };
+      }
+      results["profile-inp"].traces = runs.map((r) => r.trace);
+    }
   } finally {
     await browser.close();
   }
@@ -170,6 +296,12 @@ function renderSummary(results) {
   for (const [name, metrics] of Object.entries(results)) {
     for (const [metric, r] of Object.entries(metrics)) {
       if (metric === "traces") continue;
+      if (metric.startsWith("inp:") && r.median > r.budget) {
+        lines.push(
+          `| ${name} | ${metric} | ${r.median} | ${r.budget} | ${(r.cv * 100).toFixed(1)}% | ❌ INP over budget |`,
+        );
+        continue;
+      }
       const cv = `${(r.cv * 100).toFixed(1)}%${r.cv > config.maxCoefficientOfVariation ? " ⚠️" : ""}`;
       lines.push(
         `| ${name} | ${metric} | ${r.median} | ${r.budget} | ${cv} | ${r.ok ? "✅" : "❌ over budget"} |`,
@@ -190,3 +322,6 @@ main().catch((err) => {
   console.error(err);
   process.exit(1);
 });
+
+// Exported for the RUM label PHI test (issue #1073).
+export const PROFILE_INTERACTION_LABELS = Object.keys(PROFILE_INTERACTIONS);

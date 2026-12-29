@@ -11,11 +11,45 @@ const ROUTE_CLASSES = ['card', 'profile', 'auth', 'marketing'] as const;
 const METRICS = ['LCP', 'INP', 'CLS', 'TTFB'] as const;
 const CONNECTION_TYPES = ['slow-2g', '2g', '3g', '4g'] as const;
 const MEMORY_BUCKETS = ['low', 'mid', 'high'] as const;
+const INTERACTION_TYPES = [
+  'keyboard',
+  'pointer',
+  'tap',
+  'click',
+  'input',
+  'scroll',
+  'other',
+] as const;
 
 type RouteClass = (typeof ROUTE_CLASSES)[number];
 type Metric = (typeof METRICS)[number];
 type ConnectionType = (typeof CONNECTION_TYPES)[number];
 type MemoryBucket = (typeof MEMORY_BUCKETS)[number];
+type InteractionType = (typeof INTERACTION_TYPES)[number];
+
+// Stable, PHI-free selector labels. Anything outside this allowlist is rejected
+// so free-form text (names, emails, phone numbers, notes) can never reach RUM.
+const SELECTOR_LABELS = [
+  'tag-input',
+  'medication-add',
+  'medication-name',
+  'contact-list',
+  'contact-row',
+  'contact-reorder',
+  'allergy-input',
+  'profile-form',
+  'unknown',
+] as const;
+
+type SelectorLabel = (typeof SELECTOR_LABELS)[number];
+
+// Coarse PHI heuristics: emails, phone-like digit runs, and long free-text
+// strings. Applied to every string field before it is accepted.
+const PHI_PATTERNS: readonly RegExp[] = [
+  /[^\s@]+@[^\s@]+\.[^\s@]+/,
+  /\+?\d[\d\s().-]{6,}\d/,
+  /\b\d{3}-\d{2}-\d{4}\b/,
+];
 
 interface VitalsPayload {
   routeClass: RouteClass;
@@ -23,12 +57,15 @@ interface VitalsPayload {
   value: number;
   connection: ConnectionType | 'unknown';
   memory: MemoryBucket | 'unknown';
+  interactionType?: InteractionType;
+  selectorLabel?: SelectorLabel;
 }
 
 interface AggregationBucket {
   day: string;
   routeClass: RouteClass;
   metric: Metric;
+  interactionType?: InteractionType;
   samples: number[];
 }
 
@@ -57,21 +94,57 @@ function isMemoryBucket(value: unknown): value is MemoryBucket | 'unknown' {
   return value === 'unknown' || (typeof value === 'string' && (MEMORY_BUCKETS as readonly string[]).includes(value));
 }
 
+function isInteractionType(value: unknown): value is InteractionType {
+  return typeof value === 'string' && (INTERACTION_TYPES as readonly string[]).includes(value);
+}
+
+function isSelectorLabel(value: unknown): value is SelectorLabel {
+  return typeof value === 'string' && (SELECTOR_LABELS as readonly string[]).includes(value);
+}
+
+function containsPhi(value: string): boolean {
+  return PHI_PATTERNS.some((pattern) => pattern.test(value));
+}
+
+function hasPhiInRaw(raw: unknown): boolean {
+  if (typeof raw === 'string') return containsPhi(raw);
+  if (Array.isArray(raw)) return raw.some(hasPhiInRaw);
+  if (typeof raw === 'object' && raw !== null) {
+    return Object.values(raw as Record<string, unknown>).some(hasPhiInRaw);
+  }
+  return false;
+}
+
 function parsePayload(raw: unknown): VitalsPayload | null {
   if (typeof raw !== 'object' || raw === null) return null;
+  if (hasPhiInRaw(raw)) return null;
   const candidate = raw as Record<string, unknown>;
   if (!isRouteClass(candidate.routeClass)) return null;
   if (!isMetric(candidate.metric)) return null;
   if (typeof candidate.value !== 'number' || !Number.isFinite(candidate.value) || candidate.value < 0) return null;
   if (!isConnectionType(candidate.connection)) return null;
   if (!isMemoryBucket(candidate.memory)) return null;
-  return {
+
+  const payload: VitalsPayload = {
     routeClass: candidate.routeClass,
     metric: candidate.metric,
     value: candidate.value,
     connection: candidate.connection,
     memory: candidate.memory,
   };
+
+  if (candidate.interactionType !== undefined) {
+    if (!isInteractionType(candidate.interactionType)) return null;
+    payload.interactionType = candidate.interactionType;
+  }
+  if (candidate.selectorLabel !== undefined) {
+    if (!isSelectorLabel(candidate.selectorLabel)) return null;
+    payload.selectorLabel = candidate.selectorLabel;
+  }
+  // INP samples must be attributable to an interaction type.
+  if (payload.metric === 'INP' && payload.interactionType === undefined) return null;
+
+  return payload;
 }
 
 function isRateLimited(key: string): boolean {
@@ -96,11 +169,13 @@ function percentile(values: number[], p: number): number {
 
 function recordSample(payload: VitalsPayload): void {
   const day = new Date().toISOString().slice(0, 10);
-  const key = `${day}:${payload.routeClass}:${payload.metric}`;
+  const interactionSuffix = payload.interactionType ? `:${payload.interactionType}` : '';
+  const key = `${day}:${payload.routeClass}:${payload.metric}${interactionSuffix}`;
   const bucket = aggregationStore.get(key) ?? {
     day,
     routeClass: payload.routeClass,
     metric: payload.metric,
+    interactionType: payload.interactionType,
     samples: [],
   };
   bucket.samples.push(payload.value);
@@ -113,6 +188,16 @@ function p75ByRouteClass(): Record<string, Record<string, number>> {
   for (const bucket of aggregationStore.values()) {
     result[bucket.routeClass] = result[bucket.routeClass] ?? {};
     result[bucket.routeClass][bucket.metric] = percentile(bucket.samples, 75);
+  }
+  return result;
+}
+
+function p75InpByInteractionType(): Record<string, Record<string, number>> {
+  const result: Record<string, Record<string, number>> = {};
+  for (const bucket of aggregationStore.values()) {
+    if (bucket.metric !== 'INP' || !bucket.interactionType) continue;
+    result[bucket.routeClass] = result[bucket.routeClass] ?? {};
+    result[bucket.routeClass][bucket.interactionType] = percentile(bucket.samples, 75);
   }
   return result;
 }
@@ -149,5 +234,8 @@ export async function POST(request: NextRequest): Promise<NextResponse> {
 }
 
 export async function GET(): Promise<NextResponse> {
-  return NextResponse.json({ p75: p75ByRouteClass() });
+  return NextResponse.json({
+    p75: p75ByRouteClass(),
+    inpP75ByInteractionType: p75InpByInteractionType(),
+  });
 }

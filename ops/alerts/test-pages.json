@@ -1,0 +1,29 @@
+{
+  "$comment": "Issue #1082: tracked weekly test-page results. One entry per ISO week per service; validated by scripts/check-oncall-routing.mjs.",
+  "pages": [
+    {
+      "week": "2026-W01",
+      "service": "public-card",
+      "pagedAt": "2026-01-06T10:00:00Z",
+      "acknowledgedAt": "2026-01-06T10:04:00Z",
+      "escalated": false,
+      "notes": "Baseline test page; acknowledged by primary."
+    },
+    {
+      "week": "2026-W01",
+      "service": "attestation",
+      "pagedAt": "2026-01-06T10:10:00Z",
+      "acknowledgedAt": "2026-01-06T10:13:00Z",
+      "escalated": false,
+      "notes": "Baseline test page; acknowledged by primary."
+    },
+    {
+      "week": "2026-W01",
+      "service": "payouts",
+      "pagedAt": "2026-01-06T10:20:00Z",
+      "acknowledgedAt": "2026-01-06T10:25:00Z",
+      "escalated": false,
+      "notes": "Baseline test page; acknowledged by primary."
+    }
+  ]
+}

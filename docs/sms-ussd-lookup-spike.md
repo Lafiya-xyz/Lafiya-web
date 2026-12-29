@@ -12,7 +12,7 @@ building the channel.
 ## 1. Why this is a genuinely different problem from the web capability
 
 The existing `/card/c/<capability>` flow (`lib/emergency/capability.ts`,
-`docs/adr-003-emergency-access-capabilities.md`) already solves "bounded,
+`docs/adr/0003-emergency-access-capabilities.md`) already solves "bounded,
 revocable, digest-only-at-rest access to a critical field subset" for a
 browser bearer link. SMS/USSD reuses that trust model but changes the
 transport in ways that break several of its safety assumptions:

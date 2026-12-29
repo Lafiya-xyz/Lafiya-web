@@ -1,0 +1,14 @@
+{
+  "description": "Columns holding PHI. Every entry must have complete lineage in docs/lineage.json and a deletion path for each artifact it feeds (issue #1094).",
+  "columns": [
+    "public.profiles.name",
+    "public.profiles.date_of_birth",
+    "public.profiles.photo_url",
+    "public.profiles.blood_group",
+    "public.profiles.genotype",
+    "public.profiles.allergies",
+    "public.profiles.medications",
+    "public.profiles.chronic_conditions",
+    "public.profiles.emergency_contacts"
+  ]
+}

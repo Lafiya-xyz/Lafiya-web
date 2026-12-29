@@ -1,0 +1,315 @@
+{
+  "schema": "lafiya.accessibility-evidence.v1",
+  "standard": "WCAG 2.2 A/AA",
+  "criteria": [
+    {
+      "criterion": "1.1.1",
+      "conformance": "supports",
+      "automated": [
+        { "source": "e2e/accessibility.spec.ts (axe-core image-alt)", "verifiedAt": "2026-09-30" }
+      ],
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Decorative images are marked aria-hidden; the profile photo has a text alternative."
+    },
+    {
+      "criterion": "1.2.1",
+      "conformance": "not_applicable",
+      "gap": "No prerecorded audio-only or video-only content is published.",
+      "remarks": "Not applicable to the current product surface."
+    },
+    {
+      "criterion": "1.2.2",
+      "conformance": "not_applicable",
+      "gap": "No prerecorded video with audio is published.",
+      "remarks": "Not applicable to the current product surface."
+    },
+    {
+      "criterion": "1.2.3",
+      "conformance": "not_applicable",
+      "gap": "No prerecorded video is published.",
+      "remarks": "Not applicable to the current product surface."
+    },
+    {
+      "criterion": "1.2.4",
+      "conformance": "not_applicable",
+      "gap": "No live audio or video is published.",
+      "remarks": "Not applicable to the current product surface."
+    },
+    {
+      "criterion": "1.2.5",
+      "conformance": "not_applicable",
+      "gap": "No prerecorded video is published.",
+      "remarks": "Not applicable to the current product surface."
+    },
+    {
+      "criterion": "1.3.1",
+      "conformance": "supports",
+      "automated": [
+        { "source": "e2e/accessibility.spec.ts (axe-core)", "verifiedAt": "2026-09-30" }
+      ],
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Semantic landmarks, headings and form labels are used throughout."
+    },
+    {
+      "criterion": "1.3.2",
+      "conformance": "supports",
+      "automated": [
+        { "source": "e2e/accessibility.spec.ts (axe-core)", "verifiedAt": "2026-09-30" }
+      ],
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "DOM order matches visual reading order on all audited pages."
+    },
+    {
+      "criterion": "1.3.3",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Instructions do not rely on shape, size or position alone."
+    },
+    {
+      "criterion": "1.3.4",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Layouts reflow in both portrait and landscape orientations."
+    },
+    {
+      "criterion": "1.3.5",
+      "conformance": "supports",
+      "automated": [
+        { "source": "e2e/accessibility.spec.ts (axe-core autocomplete)", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Identity inputs declare autocomplete tokens."
+    },
+    {
+      "criterion": "1.4.1",
+      "conformance": "supports",
+      "automated": [
+        { "source": "scripts/verify-tokens-contrast.mjs", "verifiedAt": "2026-09-30" }
+      ],
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Colour is never the sole means of conveying information."
+    },
+    {
+      "criterion": "1.4.3",
+      "conformance": "supports",
+      "automated": [
+        { "source": "scripts/verify-tokens-contrast.mjs", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Design tokens are verified against 4.5:1 / 3:1 contrast in both themes."
+    },
+    {
+      "criterion": "1.4.4",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Text scales to 200% without loss of content."
+    },
+    {
+      "criterion": "1.4.5",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Text is rendered as text, not images of text."
+    },
+    {
+      "criterion": "1.4.10",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Content reflows at 320 CSS px without horizontal scrolling."
+    },
+    {
+      "criterion": "1.4.11",
+      "conformance": "supports",
+      "automated": [
+        { "source": "scripts/verify-tokens-contrast.mjs", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "UI component and graphical boundaries meet 3:1 contrast."
+    },
+    {
+      "criterion": "1.4.12",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "No loss of content when text spacing is overridden."
+    },
+    {
+      "criterion": "1.4.13",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Hover/focus content is dismissible, hoverable and persistent."
+    },
+    {
+      "criterion": "2.1.1",
+      "conformance": "supports",
+      "automated": [
+        { "source": "e2e/accessibility.spec.ts (axe-core)", "verifiedAt": "2026-09-30" }
+      ],
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "All functionality is operable from a keyboard."
+    },
+    {
+      "criterion": "2.1.2",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Focus can always be moved away from any component."
+    },
+    {
+      "criterion": "2.1.4",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "No single-character keyboard shortcuts are registered."
+    },
+    {
+      "criterion": "2.2.1",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Session timeouts are adjustable or extendable."
+    },
+    {
+      "criterion": "2.2.2",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Auto-updating content can be paused or stopped."
+    },
+    {
+      "criterion": "2.3.1",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "No content flashes more than three times per second."
+    },
+    {
+      "criterion": "2.4.1",
+      "conformance": "supports",
+      "automated": [
+        { "source": "e2e/accessibility.spec.ts (axe-core bypass)", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "A skip link and landmark regions are provided."
+    },
+    {
+      "criterion": "2.4.2",
+      "conformance": "supports",
+      "automated": [
+        { "source": "e2e/accessibility.spec.ts (axe-core document-title)", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Every page has a descriptive title."
+    },
+    {
+      "criterion": "2.4.3",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Focus order preserves meaning and operability."
+    },
+    {
+      "criterion": "2.4.4",
+      "conformance": "supports",
+      "automated": [
+        { "source": "e2e/accessibility.spec.ts (axe-core link-name)", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Link purpose is clear from link text or context."
+    },
+    {
+      "criterion": "2.4.6",
+      "conformance": "supports",
+      "automated": [
+        { "source": "e2e/accessibility.spec.ts (axe-core)", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Headings and labels describe topic or purpose."
+    },
+    {
+      "criterion": "2.4.7",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "A visible focus indicator is present on all interactive elements."
+    },
+    {
+      "criterion": "2.4.11",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Focused components are not obscured by sticky headers or banners."
+    },
+    {
+      "criterion": "2.5.1",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "No multipoint or path-based gestures are required."
+    },
+    {
+      "criterion": "2.5.2",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Actions trigger on up-event and can be cancelled."
+    },
+    {
+      "criterion": "2.5.3",
+      "conformance": "supports",
+      "automated": [
+        { "source": "e2e/accessible-name-matches-visible-text.ts", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Accessible names contain the visible label text."
+    },
+    {
+      "criterion": "2.5.4",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "No device-motion actuation is required."
+    },
+    {
+      "criterion": "2.5.7",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Dragging operations have single-pointer alternatives."
+    },
+    {
+      "criterion": "2.5.8",
+      "conformance": "supports",
+      "manual": [
+        { "source": "docs/accessibility-voice-control-audit.md", "verifiedAt": "2026-09-30" }
+      ],
+      "remarks": "Interactive targets meet the 24x24 CSS px minimum."
+    }
+  ]
+}

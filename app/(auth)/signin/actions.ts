@@ -23,6 +23,7 @@ import { logError } from "@/lib/logging/logger";
 import { coarseUserAgent } from "@/lib/sessions/user-agent";
 import { formatZodError } from "@/lib/validation/zod";
 import { defineAction } from "@/lib/actions/define-action";
+import { consumeReturnTarget } from "@/lib/url/return-target";
 
 const signInSchema = z.object({
   email: z.email("Enter a valid email address"),
@@ -131,7 +132,7 @@ async function attemptSignIn(formData: FormData): Promise<SignInState> {
     });
   }
 
-  redirect("/profile");
+  redirect(await consumeReturnTarget());
 }
 
 /**
@@ -168,6 +169,6 @@ export const signInAction = defineAction({
       return { ok: false, error: { code: "INVALID_CREDENTIALS" } };
     }
 
-    redirect("/profile");
+    redirect(await consumeReturnTarget());
   },
 });

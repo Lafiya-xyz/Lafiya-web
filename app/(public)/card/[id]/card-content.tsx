@@ -22,6 +22,7 @@ import {
   DRUG_INTERACTIONS_VERSION,
   drugInteractionWarnings,
 } from "@/lib/clinical/drug-interactions";
+import { formatMedications } from "@/lib/clinical/dose-units";
 import { OfflineEnvelopeSource } from "@/lib/emergency/offline-source";
 import type { EmergencyCardRow } from "@/lib/supabase/types";
 
@@ -155,6 +156,7 @@ export function EmergencyCardContent({
   pinGate,
   isOwner = false,
   signedPhotoUrl,
+  signedAt,
 }: {
   card: EmergencyCardRow;
   authorizationKind: "legacy" | "capability";
@@ -165,6 +167,8 @@ export function EmergencyCardContent({
   isOwner?: boolean;
   /** Issue #631: the PIN entry form, shown when fields are PIN-gated. */
   pinGate?: ReactNode;
+  /** Issue #1070: server time this card was rendered; anchors offline expiry. */
+  signedAt?: string;
 }) {
   const locale = labelLocale ?? negotiateLabelLocale(acceptLanguage);
   const t = GLOSSARY[locale];
@@ -176,6 +180,7 @@ export function EmergencyCardContent({
 
   const medications = formatMedications(
     (card.medications as unknown[] | null) ?? null,
+    locale,
   );
 
   // Issue #917: interaction warnings are computed server-side from the
@@ -472,8 +477,9 @@ export function EmergencyCardContent({
         <FacilityDirectory />
 
         <OfflineEnvelopeSource
-          cardId={card.id}
+          card={card}
           authorizationKind={authorizationKind}
+          signedAt={signedAt}
         />
       </main>
     </>

@@ -21,13 +21,13 @@ This file is the entry point for contributors and coding agents. Read it before 
 
 ## Architecture Decision Records
 
-ADRs live in `docs/adr/` and are numbered sequentially. Each ADR records context, the options considered, the decision, and the consequences. Add a new ADR (do not rewrite history) when you change a decision; supersede the old one by reference.
+ADRs live in `docs/adr/` as `NNNN-slug.md`, each with a unique number. The index of all ADRs, with status and supersession, is `docs/adr/README.md`. Each ADR records context, the options considered, the decision, and the consequences. Add a new ADR (do not rewrite history) when you change a decision; set `supersedes` on the new ADR and `superseded-by` on the old one. `npm run check:adrs` and `npm run adr:index:check` run in CI.
 
 | ADR | Title | Area |
 | --- | --- | --- |
-| `docs/adr/0001-durable-execution.md` | Durable execution for long-running workflows | Workflows, jobs, outbox |
-| `docs/adr/0002-domain-event-catalog.md` | Domain event catalog published as AsyncAPI | Outbox, webhooks, docs |
-| `docs/adr/0003-phi-module-boundary.md` | PHI isolation behind `lib/phi/` | PHI, records, exports |
+| `docs/adr/0010-durable-execution.md` | Durable execution for long-running workflows | Workflows, jobs, outbox |
+| `docs/adr/0011-domain-event-catalog.md` | Domain event catalog published as AsyncAPI | Outbox, webhooks, docs |
+| `docs/adr/0012-phi-module-boundary.md` | PHI isolation behind `lib/phi/` | PHI, records, exports |
 
 ## Design notes
 
@@ -55,9 +55,9 @@ Changes are routed to area reviewers based on what they touch:
 
 If a change spans multiple areas, request a reviewer for each. When in doubt, request the stricter review.
 
-## Durable execution (ADR-0001)
+## Durable execution (ADR-0010)
 
-Long-running, multi-step processes (verification visit lifecycle, payouts, merges) run on the durable workflow engine chosen in `docs/adr/0001-durable-execution.md`. Do not implement multi-step processes as ad hoc state columns plus cron jobs plus outbox events; model them as a workflow.
+Long-running, multi-step processes (verification visit lifecycle, payouts, merges) run on the durable workflow engine recorded in `docs/adr/0010-durable-execution.md`. Do not implement multi-step processes as ad hoc state columns plus cron jobs plus outbox events; model them as a workflow.
 
 ### Where workflow code lives
 
@@ -84,9 +84,9 @@ When a later step fails permanently, earlier steps must be undone by explicit co
 
 ### Restart survival
 
-Workflows must survive a function restart mid-flight. The acceptance test for ADR-0001 kills the process between two steps and asserts the workflow resumes from the last completed step without duplicating side effects. Add a restart test for any new workflow.
+Workflows must survive a function restart mid-flight. The acceptance test for ADR-0010 kills the process between two steps and asserts the workflow resumes from the last completed step without duplicating side effects. Add a restart test for any new workflow.
 
-## Domain event catalog (ADR-0002)
+## Domain event catalog (ADR-0011)
 
 Every domain event emitted through the outbox or a partner webhook must be documented in the AsyncAPI catalog generated from the event schema registry.
 
@@ -101,7 +101,7 @@ Every domain event emitted through the outbox or a partner webhook must be docum
 
 Annotate every payload field with its data classification (e.g. `public`, `internal`, `phi`). PHI fields must be flagged so consumers and reviewers can see what crosses the boundary. Do not add a PHI field to an event payload without a PHI reviewer.
 
-## PHI module boundary (ADR-0003)
+## PHI module boundary (ADR-0012)
 
 `lib/phi/` is the only module allowed to read PHI columns. Everything else consumes purpose-specific projections.
 

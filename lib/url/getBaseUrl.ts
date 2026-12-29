@@ -1,21 +1,36 @@
 import { headers } from "next/headers";
 
+import { logWarn } from "@/lib/logging/logger";
+
+import { resolvePublicOrigins } from "./public-origins";
+
 /**
- * Derives the site's own origin from the incoming request rather than a
- * hardcoded env var, so QR codes/links are correct on localhost, any Vercel
- * preview URL, and the eventual production domain without extra config.
+ * Returns the canonical origin for absolute URLs (card links, QR codes, wallet
+ * passes, emails). The origin is always one of the configured `PUBLIC_ORIGINS`
+ * (issue #1027). Request headers only select among those origins by host;
+ * they never introduce a new one. Unknown hosts fall back to the primary
+ * origin and emit a `host_header_rejected` event.
  */
 export async function getBaseUrl(): Promise<string> {
+  const origins = resolvePublicOrigins(process.env);
   const headersList = await headers();
-  const host =
-    headersList.get("x-forwarded-host") ??
-    headersList.get("host") ??
-    "localhost:3000";
-  const protocol =
-    headersList.get("x-forwarded-proto") ??
-    (host.startsWith("localhost") || host.startsWith("127.0.0.1")
-      ? "http"
-      : "https");
+  const requestedHost = (
+    headersList.get("x-forwarded-host") ?? headersList.get("host") ?? ""
+  )
+    .split(",")[0]
+    .trim()
+    .toLowerCase();
 
-  return `${protocol}://${host}`;
+  const matched = origins.find(
+    (origin) => new URL(origin).host.toLowerCase() === requestedHost,
+  );
+  if (matched) return matched;
+
+  if (requestedHost) {
+    logWarn("host_header_rejected", {
+      event: "host_header_rejected",
+      requestedHost: requestedHost.slice(0, 253),
+    });
+  }
+  return origins[0];
 }

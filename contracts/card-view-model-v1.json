@@ -1,0 +1,82 @@
+{
+  "contract": "lafiya.card-view-model",
+  "version": 1,
+  "locale": "en",
+  "identity": {
+    "name": "Adaeze Okafor",
+    "ageYears": 34,
+    "line": "Adaeze Okafor - 34 years old"
+  },
+  "freshness": {
+    "recordUpdatedAt": "2026-12-01T00:00:00.000Z",
+    "authorizationExpiresAt": "2026-12-04T00:00:00.000Z"
+  },
+  "verification": {
+    "state": "verified"
+  },
+  "sections": [
+    {
+      "id": "allergies",
+      "heading": "Allergies",
+      "prominence": "critical",
+      "severity": "high",
+      "disclosure": "disclosed",
+      "items": ["Penicillin", "Peanuts"],
+      "notice": null
+    },
+    {
+      "id": "medications",
+      "heading": "Current medications",
+      "prominence": "critical",
+      "severity": "normal",
+      "disclosure": "disclosed",
+      "items": ["Metformin 500mg"],
+      "notice": null
+    },
+    {
+      "id": "chronic_conditions",
+      "heading": "Chronic conditions / implants",
+      "prominence": "critical",
+      "severity": "normal",
+      "disclosure": "disclosed",
+      "items": ["Type 2 diabetes"],
+      "notice": null
+    },
+    {
+      "id": "blood_group",
+      "heading": "Blood group",
+      "prominence": "critical",
+      "severity": "normal",
+      "disclosure": "disclosed",
+      "items": ["O+"],
+      "notice": null
+    },
+    {
+      "id": "genotype",
+      "heading": "Genotype",
+      "prominence": "critical",
+      "severity": "normal",
+      "disclosure": "disclosed",
+      "items": ["AS"],
+      "notice": null
+    },
+    {
+      "id": "emergency_contacts",
+      "heading": "Emergency contacts",
+      "prominence": "standard",
+      "severity": "normal",
+      "disclosure": "disclosed",
+      "items": ["Chidi Okafor (Brother): +2348000000000"],
+      "notice": null
+    },
+    {
+      "id": "language",
+      "heading": "Language spoken",
+      "prominence": "standard",
+      "severity": "normal",
+      "disclosure": "disclosed",
+      "items": ["Igbo"],
+      "notice": null
+    }
+  ]
+}

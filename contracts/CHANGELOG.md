@@ -20,3 +20,12 @@ below that names the new file.
 - Initial published version. Holds divergences found by the nightly
   differential fuzzer (issue #958); the contracts repo must adopt the same
   vectors.
+
+## crypto-kat-v1.schema.json
+
+- Initial published version (issue #1039). Known-answer vectors for every
+  primitive and Lafiya wire format: published RFC/FIPS/NIST vectors plus
+  frozen Lafiya values (capability digest, envelope AAD). Mirrored in
+  `packages/protocol/src/test-vectors/crypto-kat-v1.json` and shipped with
+  `@lafiya/protocol`. Changing any frozen vector requires a new
+  `crypto-kat-v2` format version and a review label.

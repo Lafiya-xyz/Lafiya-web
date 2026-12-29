@@ -1,0 +1,45 @@
+name: Key ceremony rotation drill
+
+# Quarterly schedule (8th of Jan, Apr, Jul, Oct at 07:00 UTC), offset from the
+# restore drill. Runs the treasury signer rotation against Stellar testnet.
+# Runbook: ops/key-ceremony.md
+on:
+  schedule:
+    - cron: "0 7 8 1,4,7,10 *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  rotation-drill:
+    name: Testnet treasury signer rotation
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - uses: actions/setup-node@820762786026740c76f36085b0efc47a31fe5020 # v7
+        with:
+          node-version-file: .nvmrc
+          cache: npm
+
+      - name: Install dependencies
+        run: npm ci
+
+      - name: Run rotation drill (add, overlap, remove, assert)
+        run: node scripts/key-ceremony-drill.mjs > key-ceremony-drill.json
+
+      - name: Write drill summary to job summary
+        if: always()
+        run: |
+          echo "## Key ceremony rotation drill" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Run:** ${{ github.run_id }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Date:** $(date -u +%Y-%m-%dT%H:%M:%SZ)" >> "$GITHUB_STEP_SUMMARY"
+          echo "- **Commit:** ${{ github.sha }}" >> "$GITHUB_STEP_SUMMARY"
+          echo "" >> "$GITHUB_STEP_SUMMARY"
+          echo '```json' >> "$GITHUB_STEP_SUMMARY"
+          cat key-ceremony-drill.json >> "$GITHUB_STEP_SUMMARY" || true
+          echo '```' >> "$GITHUB_STEP_SUMMARY"

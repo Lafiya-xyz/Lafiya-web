@@ -3,6 +3,7 @@ import nextVitals from "eslint-config-next/core-web-vitals";
 import nextTs from "eslint-config-next/typescript";
 import noWildcardPhiSelect from "./eslint-rules/no-wildcard-phi-select.js";
 import noHardcodedJurisdiction from "./eslint-rules/no-hardcoded-jurisdiction.js";
+import mutationActionsOnly from "./eslint-rules/mutation-actions-only.js";
 
 const eslintConfig = defineConfig([
   ...nextVitals,
@@ -29,6 +30,26 @@ const eslintConfig = defineConfig([
     },
   },
   {
+    // Issue #1021: converted domain modules throw DomainError from lib/errors/
+    // so every failure carries a stable, catalogued code. Tests are exempt.
+    files: [
+      "lib/emergency/**/*.{ts,tsx}",
+      "lib/account/**/*.{ts,tsx}",
+      "lib/notifications/**/*.{ts,tsx}",
+    ],
+    ignores: ["**/*.test.{ts,tsx}"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "ThrowStatement > NewExpression[callee.name='Error']",
+          message:
+            "Throw a DomainError from lib/errors/ with a catalogued code instead of `new Error(...)` (Issue #1021).",
+        },
+      ],
+    },
+  },
+  {
     // The logger's own console.log call is the intended sink, not a leftover.
     files: ["lib/logging/logger.ts"],
     rules: {
@@ -44,6 +65,7 @@ const eslintConfig = defineConfig([
       local: {
         rules: {
           "no-wildcard-phi-select": noWildcardPhiSelect,
+          "mutation-actions-only": mutationActionsOnly,
         },
       },
     },
@@ -52,6 +74,31 @@ const eslintConfig = defineConfig([
         "error",
         {
           phiTables: ["profiles", "record_revisions", "profile_secrets"],
+        },
+      ],
+      // Issue #1022: app/**/actions.ts exports only defineMutation results.
+      "local/mutation-actions-only": "error",
+    },
+  },
+  {
+    // Issue #1055: freshness and expiry decisions must go through the Clock
+    // abstraction so ledger close time, server time and Postgres now() can be
+    // reconciled with an explicit skew budget. Raw Date.now() calls in these
+    // modules bypass that authority and cause UI/audit disagreement.
+    files: ["lib/attestation/**/*.{ts,tsx,js,jsx,mjs,cjs}", "lib/stellar/**/*.{ts,tsx,js,jsx,mjs,cjs}"],
+    ignores: ["**/*.test.{ts,tsx}", "**/*.spec.{ts,tsx}"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "CallExpression[callee.object.name='Date'][callee.property.name='now']",
+          message:
+            "Do not call Date.now() directly (Issue #1055). Use the Clock abstraction so freshness/expiry decisions share one time authority.",
+        },
+        {
+          selector: "NewExpression[callee.name='Date'][arguments.length=0]",
+          message:
+            "Do not construct a bare new Date() for time reads (Issue #1055). Use the Clock abstraction.",
         },
       ],
     },

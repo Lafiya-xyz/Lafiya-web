@@ -74,6 +74,19 @@ const securityHeaders = [
     : []),
 ];
 
+/**
+ * One stable identity per build (issue #1020). It feeds `generateBuildId`
+ * (#781), Next's `deploymentId` (which tags asset and Server Action requests
+ * so a stale client can be recognised) and `NEXT_PUBLIC_LAFIYA_BUILD_ID`
+ * (the value the client and proxy compare). Null locally, where Next's
+ * defaults apply and skew detection is inactive.
+ */
+const buildId =
+  process.env.LAFIYA_BUILD_ID ||
+  process.env.VERCEL_GIT_COMMIT_SHA ||
+  process.env.GITHUB_SHA ||
+  null;
+
 const nextConfig: NextConfig = {
   /**
    * Cache Components / Partial Prerendering (Next 16).
@@ -94,15 +107,56 @@ const nextConfig: NextConfig = {
    */
   output: "standalone",
   /**
+   * Heavy dependencies that must not be bundled into serverless function
+   * traces (issue #1072). Keeping them external avoids webpack inlining
+   * native/binary or large SDK code into every route that transitively
+   * imports a shared module.
+   */
+  serverExternalPackages: [
+    "sharp",
+    "pdf-lib",
+    "pdfkit",
+    "@stellar/stellar-sdk",
+    "passkit-generator",
+  ],
+  /**
+   * Keep heavy dependencies out of the traced output for latency-critical
+   * card routes that never use them. Routes that genuinely need these
+   * packages (e.g. `app/api/card/pdf/`) are excluded from the exclusion
+   * list below and retain their own traces.
+   */
+  outputFileTracingExcludes: {
+    "/card/**": [
+      "node_modules/sharp/**",
+      "node_modules/@img/**",
+      "node_modules/pdf-lib/**",
+      "node_modules/pdfkit/**",
+      "node_modules/@stellar/**",
+      "node_modules/passkit-generator/**",
+    ],
+    "/api/card/**": [
+      "node_modules/sharp/**",
+      "node_modules/@img/**",
+      "node_modules/@stellar/**",
+      "node_modules/passkit-generator/**",
+    ],
+  },
+  /**
    * Deterministic build ID (issue #781). The default is random per build,
    * which changes `_next/static/<buildId>/` paths and breaks hash equality
    * between two builds of one commit. Falls back to Next's default locally.
    */
-  generateBuildId: async () =>
-    process.env.LAFIYA_BUILD_ID ||
-    process.env.VERCEL_GIT_COMMIT_SHA ||
-    process.env.GITHUB_SHA ||
-    null,
+  generateBuildId: async () => buildId,
+  /**
+   * Deployment skew (issue #1020). Next tags client requests with this ID so
+   * `proxy.ts` can reject Server Actions from a previous build with a typed
+   * 409 instead of an opaque "Failed to find Server Action" failure.
+   * See docs/server-action-compatibility.md.
+   */
+  deploymentId: buildId ?? undefined,
+  env: {
+    NEXT_PUBLIC_LAFIYA_BUILD_ID: buildId ?? "",
+  },
   images: {
     remotePatterns: [
       // Derived from the configured Supabase origin (local dev + hosted).

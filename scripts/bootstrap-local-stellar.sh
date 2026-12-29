@@ -4,7 +4,8 @@
 #
 # Bootstraps a local Stellar network for the devcontainer quickstart:
 #   1. Waits for the local Stellar RPC / Horizon / Friendbot endpoints to be ready.
-#   2. Fetches the test attestation contract WASM from the contracts repo release.
+#   2. Fetches the test attestation contract WASM from the contracts repo release
+#      and verifies its SHA-256 against the pinned ATTESTATION_WASM_SHA256.
 #   3. Deploys the contract to the local network using the Stellar CLI.
 #   4. Writes the resulting contract id and network config to .env.local.
 #
@@ -23,6 +24,7 @@
 #   CONTRACTS_REPO         (default: the attestation contracts repo)
 #   CONTRACTS_RELEASE_TAG  (default: latest)
 #   CONTRACT_WASM_NAME     (default: attestation.wasm)
+#   ATTESTATION_WASM_SHA256 (required: lowercase 64-char hex SHA-256 of the WASM)
 #   ENV_FILE               (default: .env.local)
 #   STELLAR_IDENTITY       (default: local-dev)
 
@@ -36,6 +38,7 @@ STELLAR_NETWORK_PASSPHRASE="${STELLAR_NETWORK_PASSPHRASE:-Standalone Network ; F
 CONTRACTS_REPO="${CONTRACTS_REPO:-stellar/attestation-contracts}"
 CONTRACTS_RELEASE_TAG="${CONTRACTS_RELEASE_TAG:-latest}"
 CONTRACT_WASM_NAME="${CONTRACT_WASM_NAME:-attestation.wasm}"
+ATTESTATION_WASM_SHA256="${ATTESTATION_WASM_SHA256:-}"
 ENV_FILE="${ENV_FILE:-.env.local}"
 STELLAR_IDENTITY="${STELLAR_IDENTITY:-local-dev}"
 
@@ -62,12 +65,36 @@ wait_for() {
   return 1
 }
 
+# Soroban RPC only accepts JSON-RPC POSTs, so readiness is checked with getHealth.
+wait_for_rpc() {
+  local url="$1" attempts="${2:-60}" body
+  log "waiting for Stellar RPC at ${url} ..."
+  for _ in $(seq 1 "$attempts"); do
+    body="$(curl -fsS -H 'Content-Type: application/json' \
+      -d '{"jsonrpc":"2.0","id":1,"method":"getHealth"}' "$url" 2>/dev/null || true)"
+    if [[ "${body}" == *'"healthy"'* ]]; then
+      log "Stellar RPC is ready"
+      return 0
+    fi
+    sleep 2
+  done
+  log "error: timed out waiting for Stellar RPC at ${url}"
+  return 1
+}
+
 require curl
 require stellar
+require sha256sum
+
+# The WASM hash pin is mandatory: refuse to deploy an unpinned contract.
+if [[ ! "${ATTESTATION_WASM_SHA256}" =~ ^[0-9a-f]{64}$ ]]; then
+  log "error: ATTESTATION_WASM_SHA256 must be set to a lowercase 64-character hex SHA-256"
+  exit 1
+fi
 
 # 1. Wait for the local Stellar stack to accept requests.
 wait_for "${STELLAR_HORIZON_URL}/health" "Horizon"
-wait_for "${STELLAR_RPC_URL}" "Stellar RPC"
+wait_for_rpc "${STELLAR_RPC_URL}"
 
 # 2. Fetch the contract WASM from the contracts repo release.
 WASM_DIR="$(mktemp -d)"
@@ -85,6 +112,13 @@ if ! curl -fsSL -o "${WASM_PATH}" "${WASM_URL}"; then
   log "error: failed to download contract WASM from ${WASM_URL}"
   exit 1
 fi
+
+ACTUAL_WASM_SHA256="$(sha256sum "${WASM_PATH}" | cut -d' ' -f1)"
+if [[ "${ACTUAL_WASM_SHA256}" != "${ATTESTATION_WASM_SHA256}" ]]; then
+  log "error: contract WASM sha256 ${ACTUAL_WASM_SHA256} does not match pinned ${ATTESTATION_WASM_SHA256}"
+  exit 1
+fi
+log "verified contract WASM sha256 ${ACTUAL_WASM_SHA256}"
 
 # 3. Ensure a funded local identity exists, then deploy the contract.
 if ! stellar keys address "${STELLAR_IDENTITY}" >/dev/null 2>&1; then

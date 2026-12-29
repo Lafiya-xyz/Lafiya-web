@@ -103,3 +103,95 @@ export type PayoutIndexerSummary = {
   paymentCheckpoint: LedgerCheckpoint | null;
   conflictCount: number;
 };
+
+/**
+ * Classification of an inbound operation observed on a treasury or CHW
+ * account (issue #1057).
+ *
+ * - `expected`: matches an allowlisted funder deposit, the pinned USDC
+ *   issuer, or an expected memo reference.
+ * - `unsolicited`: anything else (dust, spam assets, unexpected memos).
+ */
+export type InboundOperationClassification = "expected" | "unsolicited";
+
+export type UnsolicitedReason =
+  | "dust_amount"
+  | "unknown_asset"
+  | "unknown_issuer"
+  | "unexpected_memo"
+  | "unknown_source"
+  | "self_payment";
+
+export type InboundClassificationResult = {
+  classification: InboundOperationClassification;
+  reasons: UnsolicitedReason[];
+  /** Amount in USDC base units (string to avoid precision loss). */
+  amountUsdc: string;
+  assetCode: string | null;
+  assetIssuer: string | null;
+  sourceAccount: string | null;
+  memoReference: string | null;
+};
+
+/**
+ * Quarantined unsolicited operation. Memo text is stored only as a hash and
+ * a bounded, escaped preview; raw memo text is never persisted or surfaced.
+ */
+export type QuarantinedOperation = {
+  id: string;
+  stream: StreamName;
+  accountAddress: string;
+  transactionHash: string;
+  pagingToken: string;
+  ledger: number | null;
+  amountUsdc: string;
+  assetCode: string | null;
+  assetIssuer: string | null;
+  sourceAccount: string | null;
+  reasons: UnsolicitedReason[];
+  memoHash: string | null;
+  /** Escaped, length-bounded memo preview safe for operator UIs. */
+  memoPreview: string | null;
+  observedAt: string;
+};
+
+export type QuarantineRecordInput = Omit<QuarantinedOperation, "id" | "observedAt">;
+
+/** Aggregated counters for unsolicited volume, keyed by time bucket. */
+export type UnsolicitedVolumeCounter = {
+  stream: StreamName;
+  bucketStart: string;
+  bucketSeconds: number;
+  count: number;
+  totalAmountUsdc: string;
+  reasons: Partial<Record<UnsolicitedReason, number>>;
+};
+
+export type UnsolicitedVolumeAlert = {
+  stream: StreamName;
+  bucketStart: string;
+  count: number;
+  threshold: number;
+  message: string;
+};
+
+export type QuarantineStore = {
+  /** Persist an unsolicited operation into the bounded quarantine table. */
+  recordUnsolicitedOperation(
+    input: QuarantineRecordInput,
+  ): Promise<QuarantinedOperation>;
+  /** Increment aggregated counters for the current bucket. */
+  incrementUnsolicitedVolume(
+    stream: StreamName,
+    reasons: UnsolicitedReason[],
+    amountUsdc: string,
+    observedAt: string,
+  ): Promise<UnsolicitedVolumeCounter>;
+  /** Read counters for a bucket (used by alerting and reconciliation). */
+  getUnsolicitedVolume(
+    stream: StreamName,
+    bucketStart: string,
+  ): Promise<UnsolicitedVolumeCounter | null>;
+  /** Trim quarantine rows beyond the configured size bound. */
+  pruneQuarantine(maxRows: number): Promise<number>;
+};

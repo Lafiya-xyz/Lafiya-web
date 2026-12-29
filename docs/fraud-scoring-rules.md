@@ -29,7 +29,7 @@ calls for — treat them as a shadow-mode baseline, not a final calibration.
 Every rule defaults to `shadow_mode = true`. `evaluate_fraud_rules()`
 always writes a `chw_fraud_flags` row when a rule fires, but only calls
 `quarantine_protocol_event('fraud', ...)` (which blocks settlement — see
-`docs/adr-002-chw-verification-protocol.md` for how `protocol_quarantine`
+`docs/adr/0002-chw-verification-protocol.md` for how `protocol_quarantine`
 gates the payout pipeline) when the specific rule's `shadow_mode = false`.
 This means:
 

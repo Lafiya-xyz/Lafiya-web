@@ -1,5 +1,7 @@
 import type { Metadata } from "next";
 
+import { RETENTION_PERIODS } from "@/lib/compliance/retention-rules.generated";
+
 export const metadata: Metadata = {
   title: "Privacy — Lafiya",
   robots: { index: false, follow: false },
@@ -88,10 +90,22 @@ export default function PrivacyPage() {
             Data retention
           </h2>
           <p>
-            Your profile is retained until you request deletion. When you delete
-            your account, your profile and associated data are permanently
-            removed. Attestation hashes already recorded on-chain are immutable
-            by design and cannot be erased, but they contain no health data.
+            We keep each kind of data only for as long as its retention period
+            below requires:
+          </p>
+          <ul className="list-disc pl-5">
+            {RETENTION_PERIODS.map((period) => (
+              <li key={period.retain}>
+                <span className="font-medium">{period.description}:</span>{" "}
+                {period.categories.join("; ")}.
+              </li>
+            ))}
+          </ul>
+          <p>
+            When you delete your account, your profile and associated data are
+            permanently removed. Attestation hashes already recorded on-chain
+            are immutable by design and cannot be erased, but they contain no
+            health data.
           </p>
         </section>
 

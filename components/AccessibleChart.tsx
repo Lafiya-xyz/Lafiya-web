@@ -1,6 +1,6 @@
 'use client';
 
-import { useId } from 'react';
+import { useId, useMemo, useState } from 'react';
 
 /**
  * A single data point for an accessible chart.
@@ -23,6 +23,12 @@ export interface AccessibleChartProps {
   formatValue?: (value: number) => string;
   /** Accessible label for the underlying data table. */
   tableCaption?: string;
+  /** Optional plain-language summary of the chart's key takeaway. */
+  summary?: string;
+  /** Label for the value column header (defaults to "Value"). */
+  valueLabel?: string;
+  /** Label for the category column header (defaults to "Category"). */
+  categoryLabel?: string;
 }
 
 const defaultFormatValue = (value: number): string =>

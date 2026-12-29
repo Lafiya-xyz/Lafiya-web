@@ -253,3 +253,109 @@ export function shouldWipePlanner(
   if (snapshot && snapshot.chw_id !== chwId) return true;
   return false;
 }
+
+/** A CHW candidate for re-verification assignment. */
+export type PlannerChwCandidate = {
+  chw_id: string;
+  /** LGA / service area the CHW covers. */
+  lga: string;
+  /** Remaining visit capacity for the planning window. */
+  capacity: number;
+  /** Optional tie-breaker: lower is preferred (e.g. distance in km). */
+  distance_km?: number | null;
+};
+
+/** A prioritized re-verification request awaiting assignment. */
+export type PlannerAssignmentRequest = {
+  request_id: string;
+  lga: string;
+  /** Higher is more urgent (clinical risk flags, days-to-expiry). */
+  priority: number;
+  /** Optional tie-breaker: lower is preferred (e.g. distance in km). */
+  distance_km?: number | null;
+};
+
+export type PlannerAssignmentResult = {
+  /** Chosen CHW per request id. */
+  assignments: Record<string, string>;
+  /** Requests that could not be placed (no eligible CHW / capacity). */
+  unassigned: string[];
+  /** Remaining capacity per CHW after assignment. */
+  remaining_capacity: Record<string, number>;
+};
+
+/**
+ * Pure, deterministic assignment of prioritized re-verification requests to
+ * CHWs in the patient's LGA/service area, respecting per-CHW capacity.
+ *
+ * Ordering: highest priority first, then lowest distance, then request id.
+ * CHW choice: lowest distance, then lowest current load, then chw id.
+ * Requests with no eligible CHW (or no remaining capacity) are returned as
+ * unassigned so the caller can retry on the next run.
+ */
+export function assignReverificationRequests(
+  requests: readonly PlannerAssignmentRequest[],
+  chws: readonly PlannerChwCandidate[],
+): PlannerAssignmentResult {
+  const remaining = new Map<string, number>();
+  const byLga = new Map<string, PlannerChwCandidate[]>();
+  for (const chw of chws) {
+    const cap = Number.isFinite(chw.capacity) ? Math.max(0, Math.floor(chw.capacity)) : 0;
+    remaining.set(chw.chw_id, cap);
+    const list = byLga.get(chw.lga) ?? [];
+    list.push(chw);
+    byLga.set(chw.lga, list);
+  }
+  for (const list of byLga.values()) {
+    list.sort((a, b) => {
+      const da = a.distance_km ?? Number.POSITIVE_INFINITY;
+      const db = b.distance_km ?? Number.POSITIVE_INFINITY;
+      if (da !== db) return da - db;
+      return a.chw_id < b.chw_id ? -1 : a.chw_id > b.chw_id ? 1 : 0;
+    });
+  }
+
+  const ordered = [...requests].sort((a, b) => {
+    if (a.priority !== b.priority) return b.priority - a.priority;
+    const da = a.distance_km ?? Number.POSITIVE_INFINITY;
+    const db = b.distance_km ?? Number.POSITIVE_INFINITY;
+    if (da !== db) return da - db;
+    return a.request_id < b.request_id ? -1 : a.request_id > b.request_id ? 1 : 0;
+  });
+
+  const assignments: Record<string, string> = {};
+  const unassigned: string[] = [];
+
+  for (const request of ordered) {
+    const candidates = byLga.get(request.lga) ?? [];
+    let chosen: PlannerChwCandidate | null = null;
+    let chosenLoad = Number.POSITIVE_INFINITY;
+    for (const chw of candidates) {
+      const left = remaining.get(chw.chw_id) ?? 0;
+      if (left <= 0) continue;
+      const load = (chws.find((c) => c.chw_id === chw.chw_id)?.capacity ?? 0) - left;
+      if (chosen === null) {
+        chosen = chw;
+        chosenLoad = load;
+        continue;
+      }
+      const dc = chw.distance_km ?? Number.POSITIVE_INFINITY;
+      const dch = chosen.distance_km ?? Number.POSITIVE_INFINITY;
+      if (dc < dch || (dc === dch && load < chosenLoad)) {
+        chosen = chw;
+        chosenLoad = load;
+      }
+    }
+    if (!chosen) {
+      unassigned.push(request.request_id);
+      continue;
+    }
+    assignments[request.request_id] = chosen.chw_id;
+    remaining.set(chosen.chw_id, (remaining.get(chosen.chw_id) ?? 0) - 1);
+  }
+
+  const remaining_capacity: Record<string, number> = {};
+  for (const [id, left] of remaining) remaining_capacity[id] = left;
+
+  return { assignments, unassigned, remaining_capacity };
+}

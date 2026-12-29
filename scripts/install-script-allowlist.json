@@ -1,0 +1,35 @@
+{
+  "$comment": "Reviewed dependency install scripts (Issue #1036). Each entry pins one name@version that is allowed to declare hasInstallScript in package-lock.json. Adding or bumping an entry requires a security reviewer; see SECURITY.md (Dependency install-script review). rebuild: true means scripts/rebuild-allowlisted.mjs runs `npm rebuild <name>` after npm ci.",
+  "packages": [
+    {
+      "name": "esbuild",
+      "version": "0.25.12",
+      "rebuild": false,
+      "reason": "Native binary ships in @esbuild/<platform> optionalDependencies; the install script only verifies it."
+    },
+    {
+      "name": "esbuild",
+      "version": "0.27.7",
+      "rebuild": false,
+      "reason": "Nested under tsup. Native binary ships in @esbuild/<platform> optionalDependencies; the install script only verifies it."
+    },
+    {
+      "name": "esbuild",
+      "version": "0.21.5",
+      "rebuild": false,
+      "reason": "Nested under vite-node and packages/protocol. Native binary ships in @esbuild/<platform> optionalDependencies; the install script only verifies it."
+    },
+    {
+      "name": "unrs-resolver",
+      "version": "1.12.2",
+      "rebuild": false,
+      "reason": "Rust resolver used by eslint import resolution; native binding ships in optional @unrs/* packages."
+    },
+    {
+      "name": "fsevents",
+      "version": "2.3.3",
+      "rebuild": false,
+      "reason": "macOS-only optional file-watching binding; not installed on Linux. Set rebuild: true only if a macOS build proves it needs a native step."
+    }
+  ]
+}

@@ -16,9 +16,11 @@ export const ADMIN_PURPOSES = [
   "audit-explorer",
   "partner-api",
   "partner-webhooks",
+  "payout-short-link",
   "job-lease",
   "wallet-passes",
   "synthetic-monitor",
+  "abuse-reports",
 ] as const;
 
 export type AdminPurpose = (typeof ADMIN_PURPOSES)[number];

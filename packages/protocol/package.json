@@ -21,10 +21,12 @@
     "./schemas": {
       "import": "./dist/schemas/index.js",
       "require": "./dist/schemas/index.cjs"
-    }
+    },
+    "./test-vectors/*": "./src/test-vectors/*"
   },
   "files": [
     "dist",
+    "src/test-vectors",
     "README.md"
   ],
   "scripts": {

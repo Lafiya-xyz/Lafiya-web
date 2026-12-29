@@ -116,3 +116,51 @@ export function isSameAsset(
 ): boolean {
   return a != null && b != null && a.code === b.code && a.issuer === b.issuer;
 }
+
+/** The pinned USDC issuer for a network, or null when unknown. */
+export function usdcIssuerFor(network: StellarNetwork | null): string | null {
+  return network ? NETWORK_ASSETS[network].USDC.issuer : null;
+}
+
+/**
+ * True only when the candidate is the canonical USDC for `network`, i.e. both
+ * the code and the pinned issuer match. A spoofed token that merely reuses the
+ * "USDC" code with a different issuer is rejected.
+ */
+export function isCanonicalUsdc(
+  network: StellarNetwork | null,
+  candidate: AssetIdentity | null | undefined,
+): boolean {
+  const canonical = usdcAssetFor(network);
+  if (!canonical || !candidate) return false;
+  return isSameAsset(candidate, {
+    code: canonical.code,
+    issuer: canonical.issuer,
+  });
+}
+
+/**
+ * True when the candidate carries the pinned USDC issuer for `network`,
+ * regardless of code. Useful for classifying inbound operations that must
+ * originate from the trusted issuer.
+ */
+export function hasPinnedUsdcIssuer(
+  network: StellarNetwork | null,
+  candidate: AssetIdentity | null | undefined,
+): boolean {
+  const issuer = usdcIssuerFor(network);
+  return issuer != null && candidate != null && candidate.issuer === issuer;
+}
+
+/**
+ * True when the candidate is a native (XLM) asset. Native assets have no
+ * issuer, so they can never satisfy an asset-identity comparison.
+ */
+export function isNativeAsset(
+  candidate:
+    | { asset_type?: string; asset_code?: string; asset_issuer?: string }
+    | null
+    | undefined,
+): boolean {
+  return candidate != null && candidate.asset_type === "native";
+}

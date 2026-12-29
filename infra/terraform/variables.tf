@@ -83,9 +83,27 @@ variable "dns_zone_name" {
 }
 
 variable "dns_short_link_domain" {
-  description = "Short-link host used by /r/<code> (see docs/adr-004-short-link-domain.md)."
+  description = "Short-link host used by /r/<code> (see docs/adr/0006-short-link-domain.md)."
   type        = string
   default     = "lafiya.link"
+}
+
+variable "dns_secondary_provider" {
+  description = "Secondary authoritative DNS provider for the card and short-link zones (issue #1079)."
+  type        = string
+  default     = "dnsimple"
+}
+
+variable "dns_secondary_nameservers" {
+  description = "Nameservers advertised by the secondary DNS provider."
+  type        = list(string)
+  default     = ["ns1.dnsimple.com", "ns2.dnsimple.com"]
+}
+
+variable "dns_primary_nameservers" {
+  description = "Nameservers advertised by the primary (Cloudflare) DNS provider."
+  type        = list(string)
+  default     = ["ns1.cloudflare.com", "ns2.cloudflare.com"]
 }
 
 variable "dns_vercel_cname_target" {

@@ -22,11 +22,11 @@
     {
       "name": "outbox-dispatch",
       "path": "/api/outbox/dispatch",
-      "schedule": "* * * * *",
+      "schedule": "*/5 * * * *",
       "owner": "notifications",
       "maxDurationSeconds": 30,
       "idempotency": "Outbox rows claimed with SKIP LOCKED; deliveries keyed by event ID.",
-      "maxStalenessSeconds": 600
+      "maxStalenessSeconds": 1800
     },
     {
       "name": "bulk-export",
@@ -36,6 +36,15 @@
       "maxDurationSeconds": 300,
       "idempotency": "Jobs claimed with SKIP LOCKED; NDJSON parts overwritten per job/resource type.",
       "maxStalenessSeconds": 600
+    },
+    {
+      "name": "retention-purge",
+      "path": "/api/internal/retention-purge",
+      "schedule": "23 4 * * *",
+      "owner": "platform",
+      "maxDurationSeconds": 60,
+      "idempotency": "Deletes only rows already past their retention age and not under a legal hold; lease-guarded (job_leases); resumable across runs.",
+      "maxStalenessSeconds": 129600
     },
     {
       "name": "readiness",

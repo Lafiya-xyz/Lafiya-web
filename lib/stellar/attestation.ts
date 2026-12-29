@@ -10,6 +10,12 @@ import {
   decodeScVal,
   type NativeScVal,
 } from "@/lib/stellar/soroban-lite";
+import {
+  classifySubmissionResult,
+  recordSubmissionOutcome,
+  type SubmissionClassification,
+  type SubmissionResultInput,
+} from "@/lib/stellar/submission-classifier";
 
 /**
  * Live M1 attestation lookup.
@@ -67,6 +73,62 @@ const protocolRuntimeConfig = getProtocolRuntimeConfig();
  * hard error — the card must still render the emergency data.
  */
 export const ATTESTATION_TIMEOUT_MS = 2000;
+
+/**
+ * Maximum tolerated lag between the RPC's latest ledger close time and the
+ * server clock before attestation freshness/expiry decisions fail closed
+ * (Issue #1055). A lagging RPC must never yield "verified" for an attestation
+ * within the skew window of expiry.
+ */
+export const LEDGER_LAG_BUDGET_MS = 30_000;
+
+/**
+ * Skew window around an attestation's expiry within which a lagging RPC is
+ * treated as "unverified, checking…" rather than "verified".
+ */
+export const EXPIRY_SKEW_WINDOW_MS = 60_000;
+
+/**
+ * Result of an attestation read, carrying the ledger close time observed from
+ * the RPC so callers can make ledger-time-aware freshness decisions.
+ */
+export interface AttestationReadResult {
+  attestation: Attestation | null;
+  /** Ledger close time (ms since epoch) reported by the RPC, if available. */
+  latestLedgerCloseTime?: number;
+  /** True when the RPC's latest ledger is older than the lag budget. */
+  ledgerLagging: boolean;
+}
+
+/**
+ * Decide whether an attestation should be treated as "verified" given the
+ * ledger close time and the server clock. Fails closed (returns false) when
+ * the RPC is lagging beyond the budget and the attestation is within the skew
+ * window of expiry.
+ */
+export function isAttestationFresh(
+  attestation: Attestation | null,
+  latestLedgerCloseTime: number | undefined,
+  nowMs: number = Clock.now(),
+): boolean {
+  if (!attestation) return false;
+  if (attestation.revoked) return false;
+  if (attestation.expiry === undefined) return true;
+
+  const expiryMs = attestation.expiry * 1000;
+  const ledgerLagging =
+    latestLedgerCloseTime === undefined ||
+    nowMs - latestLedgerCloseTime > LEDGER_LAG_BUDGET_MS;
+
+  if (ledgerLagging) {
+    // Fail closed when within the skew window of expiry.
+    if (nowMs >= expiryMs - EXPIRY_SKEW_WINDOW_MS) return false;
+  }
+
+  // Judge on-chain validity by ledger time when available, else server time.
+  const authorityMs = latestLedgerCloseTime ?? nowMs;
+  return authorityMs < expiryMs;
+}
 
 /**
  * Circuit breaker states for protecting against cascading RPC failures.
@@ -142,7 +204,7 @@ export class CircuitBreaker {
    */
   private shouldAttemptReset(): boolean {
     if (this.lastFailureTime === null) return false;
-    const elapsed = Date.now() - this.lastFailureTime;
+    const elapsed = Clock.now() - this.lastFailureTime;
     return elapsed >= this.config.cooldownMs;
   }
 
@@ -160,7 +222,7 @@ export class CircuitBreaker {
    */
   private onFailure(): void {
     this.failureCount++;
-    this.lastFailureTime = Date.now();
+    this.lastFailureTime = Clock.now();
     if (this.failureCount >= this.config.failureThreshold) {
       this.state = "OPEN";
     }
@@ -338,9 +400,79 @@ export function decodeAttestation(
 }
 
 type SimulateResponse = {
-  error?: { message?: string };
-  result?: { error?: string; results?: Array<{ xdr: string }> };
+  error?: { message?: string; code?: number };
+  result?: {
+    error?: string;
+    results?: Array<{ xdr: string }>;
+    restorePreamble?: unknown;
+  };
 };
+
+/**
+ * Maximum number of attempts for a single attestation simulation when the
+ * classifier says the failure is retryable (Issue #1058). Bounded by the
+ * shared retry budget so a degraded RPC cannot pin a request open.
+ */
+const ATTESTATION_MAX_ATTEMPTS = 3;
+
+/** Base delay for retryable simulation failures, in milliseconds. */
+const ATTESTATION_RETRY_BASE_MS = 150;
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/**
+ * Translate a Soroban `simulateTransaction` response into the classifier's
+ * input shape. Simulation errors are host-function / operation level codes,
+ * so they are surfaced as `simulation` results rather than raw strings.
+ */
+function toSimulationInput(body: SimulateResponse): SubmissionResultInput {
+  if (body.error) {
+    return {
+      kind: "rpc",
+      code: body.error.code !== undefined ? String(body.error.code) : "RPC_ERROR",
+      message: body.error.message,
+    };
+  }
+  if (body.result?.error) {
+    return { kind: "simulation", code: body.result.error };
+  }
+  return { kind: "success" };
+}
+
+/**
+ * Apply the classifier's action for a failed simulation. Returns the
+ * classification so the caller can decide whether to retry, restore the
+ * footprint, or fail permanently.
+ */
+function handleSimulationFailure(
+  classification: SubmissionClassification,
+  body: SimulateResponse,
+): never {
+  recordSubmissionOutcome("attestation", classification.metricLabel);
+
+  switch (classification.action) {
+    case "restore_footprint":
+      throw new AttestationArchivedError(body.result?.restorePreamble);
+    case "retry_same_tx":
+    case "rebuild_sequence":
+    case "bump_fee":
+      // Simulation is read-only: there is no sequence or fee to change, so
+      // the only meaningful retry is a fresh simulation after backoff.
+      throw new AttestationContractError(
+        body.result?.error ?? body.error?.message ?? "retryable simulation failure",
+      );
+    case "fail_permanent":
+      throw new AttestationContractError(
+        body.result?.error ?? body.error?.message ?? "permanent simulation failure",
+      );
+    default: {
+      const exhaustive: never = classification.action;
+      throw new Error(`Unhandled submission action: ${String(exhaustive)}`);
+    }
+  }
+}
 
 /**
  * Uncached lookup with circuit breaker and timeout protection.
@@ -351,12 +483,16 @@ type SimulateResponse = {
  */
 async function fetchAttestationUncached(
   recordHash: string,
-): Promise<Attestation | null> {
+): Promise<AttestationReadResult> {
   return attestationBreaker.execute(async () => {
     // Mock attestations are intentionally limited to explicitly non-production
     // environments. A production process cannot reach this branch.
     if (!serverEnv.ATTESTATION_CONTRACT_ID) {
-      return MOCK_ATTESTATIONS.get(recordHash) ?? null;
+      return {
+        attestation: MOCK_ATTESTATIONS.get(recordHash) ?? null,
+        latestLedgerCloseTime: undefined,
+        ledgerLagging: false,
+      };
     }
 
     const envelope = buildInvokeContractEnvelope(
@@ -367,35 +503,79 @@ async function fetchAttestationUncached(
 
     // The abort signal cancels the underlying HTTP request on timeout rather
     // than leaving it running.
-    const body = await withTimeout(async (signal) => {
-      const response = await upstreamFetch(
-        "soroban",
-        protocolRuntimeConfig.sorobanRpcUrl,
-        {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({
-            jsonrpc: "2.0",
-            id: 1,
-            method: "simulateTransaction",
-            params: { transaction: envelope },
-          }),
-          signal,
-        },
-      );
-      if (!response.ok) throw new Error(`Soroban RPC HTTP ${response.status}`);
-      return (await response.json()) as SimulateResponse;
-    }, ATTESTATION_TIMEOUT_MS);
+    const simulateOnce = () =>
+      withTimeout(async (signal) => {
+        const response = await upstreamFetch(
+          "soroban",
+          protocolRuntimeConfig.sorobanRpcUrl,
+          {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({
+              jsonrpc: "2.0",
+              id: 1,
+              method: "simulateTransaction",
+              params: { transaction: envelope },
+            }),
+            signal,
+          },
+        );
+        if (!response.ok) throw new Error(`Soroban RPC HTTP ${response.status}`);
+        return (await response.json()) as SimulateResponse;
+      }, ATTESTATION_TIMEOUT_MS);
 
-    if (body.error) throw new Error(`Soroban RPC error: ${body.error.message ?? "unknown"}`);
-    if (body.result?.error) throw new AttestationContractError(body.result.error);
+    let body: SimulateResponse | undefined;
+    for (let attempt = 1; attempt <= ATTESTATION_MAX_ATTEMPTS; attempt++) {
+      body = await simulateOnce();
+      const classification = classifySubmissionResult(toSimulationInput(body));
+
+      if (classification.action === "success") {
+        recordSubmissionOutcome("attestation", classification.metricLabel);
+        break;
+      }
+
+      // Archived entries are restorable, not retryable: surface immediately so
+      // the caller can issue a RestoreFootprint (Issue #896).
+      if (classification.action === "restore_footprint") {
+        handleSimulationFailure(classification, body);
+      }
+
+      const retryable =
+        classification.action === "retry_same_tx" ||
+        classification.action === "rebuild_sequence" ||
+        classification.action === "bump_fee";
+
+      if (!retryable || attempt === ATTESTATION_MAX_ATTEMPTS) {
+        handleSimulationFailure(classification, body);
+      }
+
+      recordSubmissionOutcome("attestation", classification.metricLabel);
+      const delay = classification.retryAfter ?? ATTESTATION_RETRY_BASE_MS * attempt;
+      await sleep(delay);
+    }
+
+    if (!body) {
+      throw new AttestationContractError("empty simulation response");
+    }
+
+    const latestLedgerCloseTime =
+      typeof body.latestLedgerCloseTime === "number"
+        ? body.latestLedgerCloseTime * 1000
+        : undefined;
+    const ledgerLagging =
+      latestLedgerCloseTime === undefined ||
+      Clock.now() - latestLedgerCloseTime > LEDGER_LAG_BUDGET_MS;
 
     const returnValue = body.result?.results?.[0]?.xdr;
     if (!returnValue) {
-      return null;
+      return { attestation: null, latestLedgerCloseTime, ledgerLagging };
     }
 
-    return decodeAttestation(decodeScVal(returnValue), recordHash);
+    return {
+      attestation: decodeAttestation(decodeScVal(returnValue), recordHash),
+      latestLedgerCloseTime,
+      ledgerLagging,
+    };
   });
 }
 
@@ -409,7 +589,7 @@ export const attestationFlight = new Singleflight({
   ttlMs: ATTESTATION_TIMEOUT_MS * 2,
 });
 
-function fetchAttestationCoalesced(recordHash: string): Promise<Attestation | null> {
+function fetchAttestationCoalesced(recordHash: string): Promise<AttestationReadResult> {
   return attestationFlight.do(recordHash, () => fetchAttestationUncached(recordHash));
 }
 

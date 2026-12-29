@@ -64,14 +64,49 @@ function run(command, args, options = {}) {
   });
 }
 
-function main() {
-  const { network } = parseArgs(process.argv.slice(2));
+export function resolveNetworkConfig(network) {
   const config = NETWORKS[network];
   if (!config) {
     throw new Error(
       `Unknown network "${network}". Expected one of: ${Object.keys(NETWORKS).join(", ")}.`,
     );
   }
+  return config;
+}
+
+// Extracts the on-chain contract spec (as JSON) for a contract id on a network.
+// Used by the bindings generator and by the upgrade rehearsal script, which
+// diffs the old vs. candidate spec before an upgrade is approved.
+export function extractContractSpec(contractId, network, options = {}) {
+  const config = resolveNetworkConfig(network);
+  const { rpcUrl = config.rpcUrl, networkPassphrase = config.networkPassphrase } = options;
+
+  const output = execFileSync(
+    "npx",
+    [
+      "--yes",
+      `@stellar/stellar-cli@${STELLAR_CLI_VERSION}`,
+      "contract",
+      "spec",
+      "xdr",
+      "--id",
+      contractId,
+      "--network",
+      network,
+      "--rpc-url",
+      rpcUrl,
+      "--network-passphrase",
+      networkPassphrase,
+    ],
+    { cwd: repoRoot, encoding: "utf8" },
+  );
+
+  return JSON.parse(output);
+}
+
+function main() {
+  const { network } = parseArgs(process.argv.slice(2));
+  const config = resolveNetworkConfig(network);
 
   const contractId = resolveContractId(network);
   const outDir = resolve(repoRoot, "lib/stellar/generated");
@@ -107,4 +142,11 @@ function main() {
   console.log(`Bindings written to ${outDir}`);
 }
 
-main();
+// Only run the CLI when invoked directly, so the module can be imported by
+// other scripts (e.g. the upgrade rehearsal) without side effects.
+const isDirectRun =
+  process.argv[1] && resolve(process.argv[1]) === fileURLToPath(import.meta.url);
+
+if (isDirectRun) {
+  main();
+}

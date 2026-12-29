@@ -1,0 +1,85 @@
+{
+  "$schema": "./crypto-kat-v1.schema.json",
+  "contract": "lafiya.crypto-kat",
+  "version": 1,
+  "vectors": [
+    {
+      "name": "SHA-256 of 'abc' (FIPS 180-4 example)",
+      "primitive": "sha256",
+      "source": "FIPS 180-4 Appendix B.1",
+      "input": "abc",
+      "digest": "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
+    },
+    {
+      "name": "HMAC-SHA256 test case 2 (RFC 4231)",
+      "primitive": "hmac-sha256",
+      "source": "RFC 4231 section 4.3",
+      "keyAscii": "Jefe",
+      "input": "what do ya want for nothing?",
+      "mac": "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843"
+    },
+    {
+      "name": "AES-256-GCM test case 14 (zero key, zero nonce, 16 zero bytes)",
+      "primitive": "aes-256-gcm",
+      "source": "McGrew and Viega, GCM test vectors, test case 14",
+      "keyHex": "0000000000000000000000000000000000000000000000000000000000000000",
+      "nonceHex": "000000000000000000000000",
+      "aadHex": "",
+      "plaintextHex": "00000000000000000000000000000000",
+      "ciphertextHex": "cea7403d4d606b6e074ec5d3baf39d18",
+      "tagHex": "d0d1c8a799996bf0265b98b5d48ab919"
+    },
+    {
+      "name": "Argon2id RFC 9106 section 5.3 (raw primitive parameters)",
+      "primitive": "argon2id",
+      "source": "RFC 9106 section 5.3",
+      "passwordHex": "0101010101010101010101010101010101010101010101010101010101010101",
+      "saltHex": "02020202020202020202020202020202",
+      "secretHex": "0303030303030303",
+      "associatedDataHex": "040404040404040404040404",
+      "memory": 32,
+      "passes": 3,
+      "parallelism": 4,
+      "tagLength": 32,
+      "tagHex": "0d640df58d78766c08c037a34a8b53c9d01ef0452d75b65eb52520e96b01e659"
+    },
+    {
+      "name": "Ed25519 test 1 (empty message)",
+      "primitive": "ed25519",
+      "source": "RFC 8032 section 7.1, TEST 1",
+      "seedHex": "9d61b19deffd5a60ba844af492ec2cc44449c5697b326919703bac031cae7f60",
+      "publicKeyHex": "d75a980182b10ab7d54bfed3c964073a0ee172f3daa62325af021a68f707511a",
+      "messageHex": "",
+      "signatureHex": "e5564300c360ac729086e2cc806e828a84877f1eb8e5d974d873e065224901555fb8821590a33bacc61e39701cf9b46bd25bf5f0595bbe24655141438e7a100b"
+    },
+    {
+      "name": "base64url unpadded, byte 0xfb 0xff uses '-' and '_'",
+      "primitive": "base64url",
+      "source": "RFC 4648 section 5 and section 10",
+      "bytesHex": "fbff",
+      "encoded": "-_8"
+    },
+    {
+      "name": "base64url unpadded, 'foobar' (RFC 4648 section 10)",
+      "primitive": "base64url",
+      "source": "RFC 4648 section 10",
+      "bytesAscii": "foobar",
+      "encoded": "Zm9vYmFy"
+    },
+    {
+      "name": "capability digest of 32 zero bytes (lafiya_e1_ prefix)",
+      "primitive": "lafiya-capability-digest",
+      "source": "lafiya",
+      "rawCapability": "lafiya_e1_AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA",
+      "digestHex": "056792fc7a0897da1e8ab6ab24d8b7591fa869b285691a24083466f10c7db8a8"
+    },
+    {
+      "name": "envelope AAD binds version, user id and field",
+      "primitive": "lafiya-aad",
+      "source": "lafiya",
+      "userId": "user-1",
+      "field": "allergies",
+      "aad": "v1:user-1:allergies"
+    }
+  ]
+}

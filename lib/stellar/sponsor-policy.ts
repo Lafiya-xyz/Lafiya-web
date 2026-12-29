@@ -1,5 +1,10 @@
 import { StrKey, Transaction, FeeBumpTransaction, Networks, TransactionBuilder, Operation, Asset, Keypair, SorobanDataBuilder, xdr } from '@stellar/stellar-sdk';
 import { BoundedMap } from '@/lib/bounded-map';
+import {
+  classifySubmissionResult,
+  type SubmissionAction,
+  type SubmissionClassification,
+} from '@/lib/stellar/submission-classification';
 
 /**
  * Sponsor policy engine for CHW fee-bump sponsorship (issue #558).
@@ -252,6 +257,135 @@ export function loadSponsorKeypair(secretEnv: string | undefined = process.env.C
  */
 export function sorobanFeeBumpData(): SorobanDataBuilder {
   return new SorobanDataBuilder();
+}
+
+/**
+ * Classifies a Soroban simulation error (as returned by `simulateTransaction`)
+ * into a submission action instead of surfacing the raw error string.
+ */
+export function classifySponsorSimulationError(
+  simError: string | undefined,
+): SubmissionClassification {
+  return classifySubmissionResult({ kind: 'simulation_error', error: simError ?? '' });
+}
+
+/**
+ * Classifies a `sendTransaction` result for a sponsored fee-bump into a
+ * submission action instead of surfacing the raw `errorResult` string.
+ */
+export function classifySponsorSendResult(
+  sendResult: { status?: string; errorResult?: string; errorResultXdr?: string } | undefined,
+): SubmissionClassification {
+  return classifySubmissionResult({
+    kind: 'rpc_send',
+    status: sendResult?.status,
+    errorResult: sendResult?.errorResult,
+    errorResultXdr: sendResult?.errorResultXdr,
+  });
+}
+
+export interface SponsorSubmissionOutcome {
+  /** HTTP status the caller should return to the client. */
+  httpStatus: number;
+  /** Whether the caller may retry (with the classified action applied). */
+  retryable: boolean;
+  /** Delay (ms) before retrying, when retryable. */
+  retryAfterMs?: number;
+  /** Classified action, used for metrics and retry policy. */
+  action: SubmissionAction;
+  /** Stable metric label for dashboards. */
+  metricLabel: string;
+  /** Human-readable, non-PHI message safe to return to the client. */
+  message: string;
+}
+
+/**
+ * Maps a classified submission action onto the HTTP response and retry
+ * behaviour for the sponsor fee-bump submission path.
+ */
+export function mapSponsorSubmissionOutcome(
+  classification: SubmissionClassification,
+): SponsorSubmissionOutcome {
+  const { action, retryAfter, metricLabel } = classification;
+  const retryAfterMs =
+    retryAfter === undefined
+      ? undefined
+      : typeof retryAfter === 'number'
+        ? retryAfter
+        : retryAfter.getTime() - Date.now();
+
+  switch (action) {
+    case 'retry_same_tx':
+      return {
+        httpStatus: 503,
+        retryable: true,
+        retryAfterMs,
+        action,
+        metricLabel,
+        message: 'Transaction submission is temporarily unavailable; retry the same transaction.',
+      };
+    case 'rebuild_sequence':
+      return {
+        httpStatus: 409,
+        retryable: true,
+        retryAfterMs,
+        action,
+        metricLabel,
+        message: 'Transaction sequence number is stale; rebuild with a fresh sequence before resubmitting.',
+      };
+    case 'bump_fee':
+      return {
+        httpStatus: 409,
+        retryable: true,
+        retryAfterMs,
+        action,
+        metricLabel,
+        message: 'Transaction fee was too low; bump the fee and resubmit.',
+      };
+    case 'restore_footprint':
+      return {
+        httpStatus: 409,
+        retryable: true,
+        retryAfterMs,
+        action,
+        metricLabel,
+        message: 'Transaction footprint is archived; restore the footprint and resubmit.',
+      };
+    case 'fail_permanent':
+      return {
+        httpStatus: 422,
+        retryable: false,
+        action,
+        metricLabel,
+        message: 'Transaction was rejected permanently and must not be resubmitted.',
+      };
+    default: {
+      const _exhaustive: never = action;
+      return _exhaustive;
+    }
+  }
+}
+
+/**
+ * Emits the action-labelled submission metric for dashboards. The sink is
+ * injected so tests can assert on emitted labels without a metrics backend.
+ */
+export function emitSponsorSubmissionMetric(
+  classification: SubmissionClassification,
+  sink: (metric: { name: string; labels: Record<string, string> }) => void = defaultMetricSink,
+): void {
+  sink({
+    name: 'stellar_sponsor_submission_total',
+    labels: {
+      action: classification.action,
+      metric_label: classification.metricLabel,
+    },
+  });
+}
+
+function defaultMetricSink(metric: { name: string; labels: Record<string, string> }): void {
+  // Hook point for the metrics backend; intentionally a no-op by default.
+  void metric;
 }
 
 export { Asset, xdr };

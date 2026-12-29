@@ -19,10 +19,98 @@ export const VAULT_DB = "lafiya-shift-vault";
 const META = "meta";
 const ENTRIES = "entries";
 const AUDIT = "audit";
+const NOTES = "notes";
+const RATE = "rate";
+
+// Issue #1069: structured triage notes.
+//
+// Clinically reviewed, minimal schema. Interventions are drawn from a fixed
+// coded list (no free-form drug/dose entry) and free text is length-capped.
+// The responder role is self-declared and never treated as verified.
+export const TRIAGE_NOTE_MAX_TEXT = 500;
+export const TRIAGE_NOTE_MAX_INTERVENTIONS = 12;
+export const TRIAGE_NOTE_RATE_LIMIT = 20;
+export const TRIAGE_NOTE_RATE_WINDOW_MS = 60 * 60 * 1000;
+
+export const TRIAGE_INTERVENTIONS = Object.freeze([
+  "cpr",
+  "aed_applied",
+  "oxygen",
+  "adrenaline",
+  "naloxone",
+  "aspirin",
+  "glucose",
+  "iv_access",
+  "wound_dressing",
+  "splint",
+  "immobilise_cspine",
+  "airway_position",
+  "recovery_position",
+  "tourniquet",
+  "other",
+]);
+
+export const RESPONDER_ROLES = Object.freeze([
+  "bystander",
+  "first_aider",
+  "emt",
+  "paramedic",
+  "nurse",
+  "doctor",
+  "other",
+]);
+
+/**
+ * Validates and normalises a structured triage note. Returns
+ * `{ ok: true, note }` or `{ ok: false, error }`.
+ */
+export function validateTriageNote(input, now = Date.now()) {
+  if (!input || typeof input !== "object") {
+    return { ok: false, error: "invalid_note" };
+  }
+  const at = Number(input.at ?? now);
+  if (!Number.isFinite(at) || at <= 0 || at > now + 5 * 60 * 1000) {
+    return { ok: false, error: "invalid_time" };
+  }
+  const rawInterventions = Array.isArray(input.interventions)
+    ? input.interventions
+    : [];
+  const interventions = [];
+  for (const item of rawInterventions) {
+    if (typeof item !== "string" || !TRIAGE_INTERVENTIONS.includes(item)) {
+      return { ok: false, error: "invalid_intervention" };
+    }
+    if (!interventions.includes(item)) interventions.push(item);
+  }
+  if (interventions.length > TRIAGE_NOTE_MAX_INTERVENTIONS) {
+    return { ok: false, error: "too_many_interventions" };
+  }
+  const text = typeof input.text === "string" ? input.text.trim() : "";
+  if (text.length > TRIAGE_NOTE_MAX_TEXT) {
+    return { ok: false, error: "text_too_long" };
+  }
+  const role = typeof input.role === "string" ? input.role : "";
+  if (!RESPONDER_ROLES.includes(role)) {
+    return { ok: false, error: "invalid_role" };
+  }
+  if (interventions.length === 0 && text.length === 0) {
+    return { ok: false, error: "empty_note" };
+  }
+  return {
+    ok: true,
+    note: { at, interventions, text, role },
+  };
+}
 
 /** In-memory store used by tests; mirrors the IndexedDB adapter API. */
 export function memoryVaultStore() {
-  const data = { [META]: new Map(), [ENTRIES]: new Map(), [AUDIT]: new Map() };
+  const data = {
+    [META]: new Map(),
+    [ENTRIES]: new Map(),
+    [AUDIT]: new Map(),
+    [NOTES]: new Map(),
+    [RATE]: new Map(),
+  };
   return {
     async get(store, key) {
       return data[store].get(key);
@@ -56,7 +144,7 @@ export function openVaultStore(idb = globalThis.indexedDB) {
     if (!dbPromise) {
       const open = idb.open(VAULT_DB, 1);
       open.onupgradeneeded = () => {
-        for (const name of [META, ENTRIES, AUDIT]) {
+        for (const name of [META, ENTRIES, AUDIT, NOTES, RATE]) {
           if (!open.result.objectStoreNames.contains(name)) {
             open.result.createObjectStore(name);
           }
@@ -114,6 +202,8 @@ export async function startShift(store, options = {}) {
 export async function endShift(store) {
   await store.clear(META);
   await store.clear(ENTRIES);
+  await store.clear(NOTES);
+  await store.clear(RATE);
 }
 
 export async function wipeIfExpired(store, now = Date.now()) {
@@ -185,6 +275,80 @@ export async function openVaultEntry(store, id, now = Date.now()) {
   const entry = await store.get(ENTRIES, id);
   if (!isShiftActive(shift, now) || !entry) return null;
   return decryptEntry(shift.key, entry).catch(() => null);
+}
+
+/**
+ * Adds a structured triage note to a vaulted card, encrypted under the
+ * per-device shift key. Notes are queued for sync (syncedAt: null) and are
+ * subject to a per-capability rate limit. Returns `{ ok, id }` or
+ * `{ ok: false, error }`.
+ */
+export async function addTriageNote(
+  store,
+  { entryId, capability, note },
+  now = Date.now(),
+) {
+  if (await wipeIfExpired(store, now)) return { ok: false, error: "no_shift" };
+  const shift = await getShift(store);
+  if (!isShiftActive(shift, now)) return { ok: false, error: "no_shift" };
+  if (!entryId) return { ok: false, error: "missing_entry" };
+  const entry = await store.get(ENTRIES, entryId);
+  if (!entry) return { ok: false, error: "unknown_entry" };
+
+  const validated = validateTriageNote(note, now);
+  if (!validated.ok) return validated;
+
+  const capKey = String(capability ?? "anonymous");
+  const rate = (await store.get(RATE, capKey)) ?? { count: 0, windowStart: now };
+  if (now - rate.windowStart >= TRIAGE_NOTE_RATE_WINDOW_MS) {
+    rate.count = 0;
+    rate.windowStart = now;
+  }
+  if (rate.count >= TRIAGE_NOTE_RATE_LIMIT) {
+    return { ok: false, error: "rate_limited" };
+  }
+
+  const id = crypto.randomUUID();
+  const iv = crypto.getRandomValues(new Uint8Array(12));
+  const plaintext = new TextEncoder().encode(
+    JSON.stringify({
+      entryId,
+      capability: capKey,
+      note: validated.note,
+      createdAt: now,
+    }),
+  );
+  const data = await crypto.subtle.encrypt(
+    { name: "AES-GCM", iv },
+    shift.key,
+    plaintext,
+  );
+  await store.put(NOTES, id, { id, entryId, createdAt: now, syncedAt: null, iv, data });
+  await store.put(RATE, capKey, { count: rate.count + 1, windowStart: rate.windowStart });
+  return { ok: true, id };
+}
+
+/** Lists queued (unsynced) triage notes, decrypted. */
+export async function listPendingTriageNotes(store, now = Date.now()) {
+  if (await wipeIfExpired(store, now)) return [];
+  const shift = await getShift(store);
+  if (!isShiftActive(shift, now)) return [];
+  const notes = await store.values(NOTES);
+  const out = [];
+  for (const record of notes) {
+    if (record.syncedAt) continue;
+    const plain = await decryptEntry(shift.key, record).catch(() => null);
+    if (plain) out.push({ id: record.id, ...plain });
+  }
+  return out.sort((a, b) => a.createdAt - b.createdAt);
+}
+
+/** Marks a queued note as synced so it is delivered exactly once. */
+export async function markTriageNoteSynced(store, id, now = Date.now()) {
+  const record = await store.get(NOTES, id);
+  if (!record) return false;
+  await store.put(NOTES, id, { ...record, syncedAt: now });
+  return true;
 }
 
 /** Sends queued coarse audit buckets; kept queued when offline. */

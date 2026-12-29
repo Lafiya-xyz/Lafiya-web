@@ -28,8 +28,18 @@ export const CLINICAL_FIELDS = [
 
 export type ClinicalField = (typeof CLINICAL_FIELDS)[number];
 
-/** Versioned envelope header prefix, e.g. `v1:<keyId>:<iv>:<tag>:<ct>`. */
-export const ENVELOPE_VERSION = "v1";
+/**
+ * Versioned envelope header prefix.
+ *
+ * - `v1:<keyId>:<iv>:<tag>:<ct>` — legacy: `<keyId>` names the master key that
+ *   wrapped the data key, and the data key version is implicitly 1.
+ * - `v2:<dataKeyVersion>:<masterKeyId>:<iv>:<tag>:<ct>` — ciphertext names the
+ *   data key version while the wrapped data key names its master key, so a
+ *   master-key rotation does not invalidate existing ciphertext.
+ */
+export const ENVELOPE_VERSION = "v2";
+/** Legacy envelope version, still readable. */
+export const LEGACY_ENVELOPE_VERSION = "v1";
 
 const ALGORITHM = "aes-256-gcm";
 const KEY_BYTES = 32; // AES-256
@@ -50,10 +60,36 @@ export interface KeyProvider {
   unwrapDataKey(keyId: string, wrappedDataKey: Buffer): Promise<Buffer>;
 }
 
-/** A wrapped per-user data key as persisted alongside the user record. */
+/**
+ * A wrapped per-user data key as persisted alongside the user record.
+ *
+ * `keyId` names the master key (KEK) that wrapped the data key; `version` is
+ * the data key version that ciphertext envelopes reference.
+ */
 export interface WrappedDataKey {
   keyId: string;
   wrapped: Buffer;
+  version?: number;
+}
+
+/** A single versioned entry in the per-user data-key store. */
+export interface DataKeyEntry {
+  version: number;
+  keyId: string;
+  wrapped: Buffer;
+}
+
+/** Versioned data-key store: every data key version a user has ever had. */
+export interface DataKeyStore {
+  activeVersion: number;
+  keys: DataKeyEntry[];
+}
+
+/** Default data key version for legacy (v1) wrapped keys. */
+export const INITIAL_DATA_KEY_VERSION = 1;
+
+function dataKeyVersion(wrappedDataKey: WrappedDataKey): number {
+  return wrappedDataKey.version ?? INITIAL_DATA_KEY_VERSION;
 }
 
 /**
@@ -62,24 +98,167 @@ export interface WrappedDataKey {
  */
 export async function generateWrappedDataKey(
   provider: KeyProvider,
+  version: number = INITIAL_DATA_KEY_VERSION,
 ): Promise<WrappedDataKey> {
   const keyId = provider.activeKeyId();
   const dataKey = randomBytes(KEY_BYTES);
   const wrapped = await provider.wrapDataKey(keyId, dataKey);
   // Best-effort scrub of the raw key from this scope.
   dataKey.fill(0);
-  return { keyId, wrapped };
+  return { keyId, wrapped, version };
 }
 
 /**
- * Build the AAD that binds a ciphertext to its owner and logical field.
- * Binding both prevents cross-user and cross-field ciphertext substitution.
+ * Build a versioned data-key store from a single wrapped key (migration path
+ * for users created before the store existed).
  */
-export function buildAad(userId: string, field: ClinicalField): Buffer {
+export function dataKeyStoreFromWrapped(
+  wrappedDataKey: WrappedDataKey,
+): DataKeyStore {
+  const version = dataKeyVersion(wrappedDataKey);
+  return {
+    activeVersion: version,
+    keys: [
+      {
+        version,
+        keyId: wrappedDataKey.keyId,
+        wrapped: wrappedDataKey.wrapped,
+      },
+    ],
+  };
+}
+
+/** Look up a data key entry by version, or throw if it is unknown. */
+export function getDataKeyEntry(
+  store: DataKeyStore,
+  version: number,
+): DataKeyEntry {
+  const entry = store.keys.find((k) => k.version === version);
+  if (!entry) {
+    throw new Error(`data key version ${version} not found in store`);
+  }
+  return entry;
+}
+
+/**
+ * Add a new data key version to the store and make it active. Existing
+ * versions stay readable so data written under them still decrypts.
+ */
+export async function rotateDataKey(
+  provider: KeyProvider,
+  store: DataKeyStore,
+): Promise<DataKeyStore> {
+  const nextVersion =
+    store.keys.reduce((max, k) => Math.max(max, k.version), 0) + 1;
+  const next = await generateWrappedDataKey(provider, nextVersion);
+  return {
+    activeVersion: nextVersion,
+    keys: [
+      ...store.keys,
+      { version: nextVersion, keyId: next.keyId, wrapped: next.wrapped },
+    ],
+  };
+}
+
+/**
+ * Re-wrap a single data key entry under the provider's active master key.
+ * The data key version is unchanged, so ciphertext stays readable throughout.
+ */
+export async function rewrapDataKeyEntry(
+  provider: KeyProvider,
+  entry: DataKeyEntry,
+): Promise<DataKeyEntry> {
+  const masterKeyId = provider.activeKeyId();
+  if (entry.keyId === masterKeyId) {
+    return entry;
+  }
+  const dataKey = await provider.unwrapDataKey(entry.keyId, entry.wrapped);
+  try {
+    const wrapped = await provider.wrapDataKey(masterKeyId, dataKey);
+    return { version: entry.version, keyId: masterKeyId, wrapped };
+  } finally {
+    dataKey.fill(0);
+  }
+}
+
+/**
+ * Resumable re-wrap of every data key in the store under the active master
+ * key. Each entry is replaced atomically in the returned store, so an
+ * interrupted run leaves every row readable: entries already re-wrapped use
+ * the new master key, the rest still use the old one.
+ */
+export async function rewrapDataKeyStore(
+  provider: KeyProvider,
+  store: DataKeyStore,
+  onProgress?: (updated: DataKeyStore) => Promise<void> | void,
+): Promise<DataKeyStore> {
+  let current: DataKeyStore = { ...store, keys: [...store.keys] };
+  for (let i = 0; i < current.keys.length; i += 1) {
+    const rewrapped = await rewrapDataKeyEntry(provider, current.keys[i]);
+    if (rewrapped === current.keys[i]) {
+      continue;
+    }
+    const keys = [...current.keys];
+    keys[i] = rewrapped;
+    current = { ...current, keys };
+    if (onProgress) {
+      await onProgress(current);
+    }
+  }
+  return current;
+}
+
+/**
+ * Master keys still referenced by any data key in the store. A master key in
+ * this set must not be retired.
+ */
+export function masterKeysInUse(store: DataKeyStore): Set<string> {
+  return new Set(store.keys.map((k) => k.keyId));
+}
+
+/**
+ * Guard for master-key retirement: throws if the master key is still used to
+ * wrap any data key in the store.
+ */
+export function assertMasterKeyRetirable(
+  store: DataKeyStore,
+  masterKeyId: string,
+): void {
+  if (masterKeysInUse(store).has(masterKeyId)) {
+    throw new Error(
+      `master key ${masterKeyId} is still in use and cannot be retired`,
+    );
+  }
+}
+
+/**
+ * Build the AAD that binds a ciphertext to its owner, logical field and data
+ * key version. Binding all three prevents cross-user, cross-field and
+ * cross-version ciphertext substitution.
+ */
+export function buildAad(
+  userId: string,
+  field: ClinicalField,
+  version: number = INITIAL_DATA_KEY_VERSION,
+): Buffer {
   if (!userId) {
     throw new Error("buildAad: userId is required");
   }
-  return Buffer.from(`${ENVELOPE_VERSION}:${userId}:${field}`, "utf8");
+  return Buffer.from(
+    `${ENVELOPE_VERSION}:${version}:${userId}:${field}`,
+    "utf8",
+  );
+}
+
+/** Legacy v1 AAD, kept so pre-rotation ciphertext remains readable. */
+function buildLegacyAad(userId: string, field: ClinicalField): Buffer {
+  if (!userId) {
+    throw new Error("buildAad: userId is required");
+  }
+  return Buffer.from(
+    `${LEGACY_ENVELOPE_VERSION}:${userId}:${field}`,
+    "utf8",
+  );
 }
 
 /**

@@ -1,7 +1,6 @@
 import { NextResponse } from "next/server";
 
-import { checkAndIncrementFrequency } from "@/lib/frequency-limit";
-import { fixedWindowHeaders } from "@/lib/gcra-limit";
+import { consumeOperationCost, costBudgetDenied } from "@/lib/gcra-limit";
 import { logError } from "@/lib/logging/logger";
 import { QrCapacityError } from "@/lib/qr/generateQrDataUrl";
 import { createClient } from "@/lib/supabase/server";
@@ -14,13 +13,6 @@ import {
   type WallpaperFieldValues,
   type WallpaperResolution,
 } from "@/lib/wallpaper/generateWallpaper";
-
-// Caps how many wallpapers a single authenticated user can generate in a
-// rolling window. Each generation is a real (if small) render — QR encode
-// plus an SVG rasterize/composite — so this bounds burst load the same way
-// UPLOAD_FREQUENCY_MAX does for photo uploads in ../photo/route.ts.
-const WALLPAPER_FREQUENCY_MAX = 10;
-const WALLPAPER_FREQUENCY_WINDOW_SECONDS = 60;
 
 function isWallpaperResolution(value: unknown): value is WallpaperResolution {
   return typeof value === "string" && value in WALLPAPER_RESOLUTIONS;
@@ -38,24 +30,11 @@ export async function POST(request: Request) {
       return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
     }
 
-    const frequency = await checkAndIncrementFrequency(
-      `wallpaper-generate:${user.id}`,
-      WALLPAPER_FREQUENCY_MAX,
-      WALLPAPER_FREQUENCY_WINDOW_SECONDS,
-    );
-
-    if (!frequency.allowed) {
-      return NextResponse.json(
-        { error: "Too many wallpaper generations. Please try again shortly." },
-        {
-          status: 429,
-          headers: fixedWindowHeaders(
-            frequency,
-            WALLPAPER_FREQUENCY_MAX,
-            WALLPAPER_FREQUENCY_WINDOW_SECONDS,
-          ),
-        },
-      );
+    // Issue #1030: each generation is a real render (QR encode plus SVG
+    // rasterize/composite), so it draws on the account's cost-weighted budget.
+    const limit = await consumeOperationCost("wallpaper", user.id);
+    if (!limit.allowed) {
+      return costBudgetDenied(limit);
     }
 
     let body: unknown;

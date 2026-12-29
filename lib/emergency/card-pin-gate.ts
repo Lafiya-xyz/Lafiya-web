@@ -2,6 +2,7 @@ import "server-only";
 
 import { cookies } from "next/headers";
 
+import { DomainError } from "@/lib/errors/domain-error";
 import { logError } from "@/lib/logging/logger";
 import { createAdminClient } from "@/lib/supabase/admin";
 
@@ -39,7 +40,7 @@ export async function getCapabilityPinGate(
       p_unlock_digest: unlockToken ? digestUnlockToken(unlockToken) : "",
     });
     const gate = data?.[0];
-    if (error || !gate) throw new Error("CARD_PIN_GATE_UNAVAILABLE");
+    if (error || !gate) throw new DomainError("CARD_PIN_GATE_UNAVAILABLE");
     if (gate.gated_fields.length === 0 || gate.unlocked) {
       return {
         withheld: [],
@@ -71,7 +72,7 @@ export async function getLegacyPinGatedFields(
       "get_legacy_card_pin_gated_fields",
       { p_card_id: cardId },
     );
-    if (error) throw new Error("CARD_PIN_GATE_UNAVAILABLE");
+    if (error) throw new DomainError("CARD_PIN_GATE_UNAVAILABLE");
     return data ?? [];
   } catch (error) {
     logError("Failed to read card PIN gate", error, { route: "/card/[id]" });

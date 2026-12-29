@@ -17,7 +17,7 @@ record_hash = HMAC-SHA256(emergency-relevant card fields, patient's secret)
 ```
 
 `record_hash` is what gets attested **immutably on Stellar** (see
-`docs/adr-002-chw-verification-protocol.md` / README's Attestation & Trust
+`docs/adr/0002-chw-verification-protocol.md` / README's Attestation & Trust
 Layer section). This has one consequence that shapes everything below:
 
 > **Changing a patient's secret makes every existing on-chain attestation

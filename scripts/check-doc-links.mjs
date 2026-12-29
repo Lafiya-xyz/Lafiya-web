@@ -2,7 +2,8 @@
 /**
  * scripts/check-doc-links.mjs
  *
- * Scans docs/*.md and README.md for relative markdown links and verifies that
+ * Scans docs/**/*.md, README.md, AGENTS.md and CONTRIBUTING.md for relative
+ * markdown links and verifies that
  * each linked file actually exists on disk.
  *
  * External (http/https) links are intentionally skipped — they require network
@@ -25,9 +26,11 @@ const ROOT = resolve(new URL(".", import.meta.url).pathname, "..");
 function collectMarkdownFiles() {
   const files = [];
 
-  // README.md at root
-  const readme = join(ROOT, "README.md");
-  if (existsSync(readme)) files.push(readme);
+  // Root-level contributor docs
+  for (const name of ["README.md", "AGENTS.md", "CONTRIBUTING.md"]) {
+    const file = join(ROOT, name);
+    if (existsSync(file)) files.push(file);
+  }
 
   // docs/*.md (non-recursive — subdirectories like docs/operations/ are also included)
   function scanDir(dir) {

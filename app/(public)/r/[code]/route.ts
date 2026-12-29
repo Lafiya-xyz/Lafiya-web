@@ -1,5 +1,5 @@
 /**
- * Short-link redirect prototype (issue #627, ADR-004).
+ * Short-link redirect prototype (issue #627, ADR-0006).
  *
  * GET /r/<code>
  *
@@ -16,6 +16,7 @@
 
 import { NextResponse } from "next/server";
 import { createClient } from "@/lib/supabase/server";
+import { getBaseUrl } from "@/lib/url/getBaseUrl";
 
 const CODE_PATTERN = /^[A-Za-z0-9]{6,16}$/;
 
@@ -41,8 +42,10 @@ export async function GET(
     return new NextResponse("Not found.", { status: 404 });
   }
 
+  // Issue #1027: the redirect target is built from the canonical origin only.
+  const baseUrl = await getBaseUrl();
   return NextResponse.redirect(
-    new URL(`/card/${(data as { card_public_id: string }).card_public_id}`, process.env.NEXT_PUBLIC_APP_URL ?? "https://lafiya.xyz"),
+    new URL(`/card/${(data as { card_public_id: string }).card_public_id}`, baseUrl),
     {
       status: 302,
       headers: {

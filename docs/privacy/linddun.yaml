@@ -1,0 +1,617 @@
+# LINDDUN privacy threat model (issue #1048).
+#
+# Privacy counterpart to the STRIDE/attacker threat models. The data-flow
+# diagram (dfd) lists every element; each threat walks one LINDDUN category
+# over one or more elements and must be traced to:
+#   - mitigations: repository paths (code or tests) that implement or verify
+#     the mitigation, or
+#   - accepted_risk: an owner and a review date, when no mitigation exists.
+# Validated in CI by `npm run linddun:check` (scripts/check-linddun.mjs). The
+# check fails if a referenced file disappears, a DFD element has no threat, a
+# LINDDUN category is never walked, or an accepted risk's review date has
+# passed. Never put patient data (PHI) in this file.
+version: 1
+last_reviewed: "2026-12-22"
+privacy_reviewer: "PENDING — named privacy reviewer required before release"
+
+dfd:
+  external_entities:
+    - id: EE-PATIENT
+      name: Patient (card owner)
+    - id: EE-RESPONDER
+      name: Responder (anyone who scans or taps a card)
+    - id: EE-CHW
+      name: Community health worker (verifies records)
+    - id: EE-PARTNER
+      name: Partner (API consumer and webhook receiver)
+    - id: EE-OPERATOR
+      name: Operator (Lafiya staff and admins)
+    - id: EE-STELLAR
+      name: Stellar network (public ledger)
+    - id: EE-SMS
+      name: SMS provider (Termii, Twilio backup)
+    - id: EE-EMAIL
+      name: Email provider
+    - id: EE-SUPABASE
+      name: Supabase (hosted Postgres and auth)
+    - id: EE-SENTRY
+      name: Sentry (error reporting)
+
+  processes:
+    - id: P-CARD
+      name: Card lookup and render
+      location: app/scan
+    - id: P-PIN
+      name: Card PIN gate
+      location: lib/emergency/card-pin-gate.ts
+    - id: P-CAPABILITY
+      name: Share capability issuance and revocation
+      location: lib/emergency/capability.ts
+    - id: P-OFFLINE
+      name: Offline card cache on responder device
+      location: lib/emergency/offline-source.tsx
+    - id: P-NOTIFY
+      name: Emergency contact notification
+      location: lib/emergency/notify-contacts.ts
+    - id: P-BREAKGLASS
+      name: Break-glass access audit
+      location: lib/emergency/break-glass.ts
+    - id: P-PROFILE
+      name: Profile and consent editor
+      location: "app/(auth)/profile"
+    - id: P-CHW
+      name: CHW verification workflow
+      location: lib/chw-protocol/workflow.ts
+    - id: P-ATTEST
+      name: Record attestation
+      location: lib/attestation/recordHash.ts
+    - id: P-WALLET
+      name: Wallet pass builder
+      location: lib/wallet-passes/passContent.ts
+    - id: P-PARTNER
+      name: Partner delivery and API keys
+      location: lib/webhooks/partner-deliveries.ts
+    - id: P-ANALYTICS
+      name: De-identified analytics replica transform
+      location: lib/analytics/replica-transform.ts
+    - id: P-AUDIT
+      name: Admin audit explorer
+      location: lib/audit/explorer.ts
+    - id: P-PRIVACY-MAP
+      name: Patient data map
+      location: lib/privacy/data-map.ts
+    - id: P-LOG
+      name: Application logging
+      location: lib/logging/logger.ts
+
+  data_stores:
+    - id: DS-PHI
+      name: Clinical record tables (PHI)
+      location: lib/phi/index.ts
+    - id: DS-DEVICE
+      name: Responder device cache
+    - id: DS-LEDGER
+      name: Stellar record fingerprints
+    - id: DS-AUDIT
+      name: Break-glass and audit tables
+    - id: DS-ANALYTICS
+      name: De-identified analytics replica
+
+  flows:
+    - id: F-01
+      from: EE-PATIENT
+      to: P-PROFILE
+      data: Clinical fields, consent choices, contact details
+    - id: F-02
+      from: P-PROFILE
+      to: DS-PHI
+      data: Encrypted clinical fields
+    - id: F-03
+      from: EE-RESPONDER
+      to: P-CARD
+      data: Card or share capability token
+    - id: F-04
+      from: P-CARD
+      to: EE-RESPONDER
+      data: Emergency fields the patient allowed
+    - id: F-05
+      from: EE-RESPONDER
+      to: P-PIN
+      data: PIN attempt
+    - id: F-06
+      from: P-OFFLINE
+      to: DS-DEVICE
+      data: Cached emergency fields
+    - id: F-07
+      from: P-BREAKGLASS
+      to: DS-AUDIT
+      data: Responder identity, time, patient reference
+    - id: F-08
+      from: P-NOTIFY
+      to: EE-SMS
+      data: Contact phone number and templated message
+    - id: F-09
+      from: P-ATTEST
+      to: EE-STELLAR
+      data: Keyed record fingerprint
+    - id: F-10
+      from: EE-CHW
+      to: P-CHW
+      data: Verification decision on a record
+    - id: F-11
+      from: P-CHW
+      to: DS-PHI
+      data: Verification status and notes
+    - id: F-12
+      from: EE-PARTNER
+      to: P-PARTNER
+      data: API key and partner requests
+    - id: F-13
+      from: DS-PHI
+      to: P-ANALYTICS
+      data: Logical replication stream of record rows
+    - id: F-14
+      from: EE-OPERATOR
+      to: P-AUDIT
+      data: Audit queries with justification
+    - id: F-15
+      from: P-LOG
+      to: EE-SENTRY
+      data: Error reports and request context
+    - id: F-16
+      from: P-WALLET
+      to: EE-PATIENT
+      data: Wallet pass with card link
+    - id: F-17
+      from: P-PRIVACY-MAP
+      to: EE-PATIENT
+      data: Processor list and active flows
+    - id: F-18
+      from: P-NOTIFY
+      to: EE-EMAIL
+      data: Contact email address and templated message
+    - id: F-19
+      from: P-ATTEST
+      to: DS-LEDGER
+      data: Fingerprint commitment and ledger reference
+    - id: F-20
+      from: P-OFFLINE
+      to: EE-SUPABASE
+      data: Patient record reads over the network
+
+threats:
+  # Linkability
+  - id: LND-001
+    category: linkability
+    elements:
+      - EE-RESPONDER
+      - P-CARD
+      - F-03
+    title: Repeated lookups link one responder or device to one patient
+    description: >
+      Card or share lookups from the same device or network can be correlated
+      across visits, revealing who was treated when.
+    accepted_risk:
+      owner: "Privacy reviewer (named person pending)"
+      review_date: "2027-03-31"
+      rationale: >
+        Linkability is inherent to an emergency lookup: the card must resolve
+        the same way for any responder. Mitigated only by the request-level
+        rate limit. Revisit if lookup logs are retained beyond incident need.
+
+  - id: LND-002
+    category: linkability
+    elements:
+      - P-ATTEST
+      - DS-LEDGER
+      - EE-STELLAR
+      - F-09
+      - F-19
+    title: Public record fingerprints link attestations of one patient
+    description: >
+      Stable fingerprints on the public ledger let observers link every
+      attestation made for the same record.
+    mitigations:
+      - lib/attestation/recordSecret.ts
+      - lib/attestation/recordHash.test.ts
+    accepted_risk:
+      owner: "Privacy reviewer (named person pending)"
+      review_date: "2027-03-31"
+      rationale: >
+        The per-patient secret stops cross-patient linkage, but attestations
+        of the same record revision remain linkable on the ledger. Ledger
+        immutability makes this permanent.
+
+  - id: LND-003
+    category: linkability
+    elements:
+      - P-ANALYTICS
+      - DS-ANALYTICS
+      - F-13
+    title: Analytics rows link the same person across tables and time
+    description: >
+      Pseudonymous identifiers in the analytics replica let analysts join rows
+      about one person across tables and over time.
+    mitigations:
+      - lib/analytics/replica-transform.ts
+      - lib/analytics/replica-transform.test.ts
+
+  # Identifiability
+  - id: LND-004
+    category: identifiability
+    elements:
+      - EE-RESPONDER
+      - P-CARD
+      - F-04
+    title: Card content identifies the patient to a responder
+    description: >
+      Name, date of birth and similar fields shown on the card identify the
+      patient to anyone who sees the card.
+    accepted_risk:
+      owner: "Privacy reviewer (named person pending)"
+      review_date: "2027-03-31"
+      rationale: >
+        Identification is the purpose of an emergency card. Exposure is limited
+        to fields the patient chose to show (see LND-012).
+
+  - id: LND-005
+    category: identifiability
+    elements:
+      - P-ATTEST
+      - DS-LEDGER
+      - F-19
+    title: Brute force of a fingerprint identifies the patient
+    description: >
+      An adversary who knows name and age may guess the rest of the record and
+      match a public fingerprint.
+    mitigations:
+      - lib/attestation/recordSecret.ts
+      - lib/attestation/recordHash.bruteforce.test.ts
+
+  - id: LND-006
+    category: identifiability
+    elements:
+      - P-NOTIFY
+      - EE-SMS
+      - EE-EMAIL
+      - F-08
+      - F-18
+    title: Contact notifications reveal the patient to third parties
+    description: >
+      A notification reaches a phone or inbox that others can read, and the
+      SMS and email providers see the contact address.
+    mitigations:
+      - lib/emergency/notify-contacts.ts
+    accepted_risk:
+      owner: "Privacy reviewer (named person pending)"
+      review_date: "2027-03-31"
+      rationale: >
+        Messages contain only the patient's first name when disclosure allows
+        and a facility name. Providers are contracted processors listed in the
+        processing register. The notification copy is still a placeholder.
+
+  - id: LND-007
+    category: identifiability
+    elements:
+      - EE-CHW
+      - P-CHW
+      - EE-STELLAR
+      - F-09
+      - F-10
+    title: Public CHW identity links a worker to patient verifications
+    description: >
+      A CHW's ledger identity lets observers see which patients they verified.
+    mitigations:
+      - lib/stellar/chw-identity.ts
+      - lib/stellar/chw-identity.test.ts
+
+  # Non-repudiation
+  - id: LND-008
+    category: non-repudiation
+    elements:
+      - EE-PATIENT
+      - DS-LEDGER
+      - EE-STELLAR
+    title: Patient cannot withdraw a ledger fingerprint
+    description: >
+      Once a fingerprint is on the public ledger it cannot be erased, even
+      after the patient withdraws consent or deletes the account.
+    mitigations:
+      - lib/stellar/attestation.ts
+    accepted_risk:
+      owner: "Privacy reviewer (named person pending)"
+      review_date: "2027-03-31"
+      rationale: >
+        Only keyed fingerprints are written, never clinical fields, so there is
+        no health content to remove. The residual is the fingerprint itself and
+        cannot be fixed by the system.
+
+  - id: LND-009
+    category: non-repudiation
+    elements:
+      - P-BREAKGLASS
+      - DS-AUDIT
+      - F-07
+    title: Break-glass audit binds responder identity for the patient
+    description: >
+      The audit row records which responder accessed the patient's record, and
+      it persists after erasure requests.
+    accepted_risk:
+      owner: "Privacy reviewer (named person pending)"
+      review_date: "2027-03-31"
+      rationale: >
+        Accountability for emergency access requires an immutable record. Its
+        retention period must be stated in the processing register.
+
+  # Detectability
+  - id: LND-010
+    category: detectability
+    elements:
+      - P-PIN
+      - EE-RESPONDER
+      - F-05
+    title: Reveal controls reveal which sensitive fields a patient holds
+    description: >
+      Whether a PIN prompt or reveal button appears can reveal a sensitive
+      value such as a diagnosis.
+    mitigations:
+      - lib/emergency/card-pin-gate.ts
+      - lib/emergency/card-pin.test.ts
+
+  - id: LND-011
+    category: detectability
+    elements:
+      - P-CARD
+      - EE-RESPONDER
+      - F-03
+    title: Lookup response reveals whether a card exists
+    description: >
+      Differences in status code or timing show whether a card ID is valid.
+    mitigations:
+      - lib/security/timing.ts
+      - lib/security/timing.test.ts
+      - tests/integration/rate-limit.test.ts
+
+  # Disclosure of information
+  - id: LND-012
+    category: disclosure
+    elements:
+      - P-CARD
+      - F-04
+      - EE-RESPONDER
+    title: Card shows fields the patient did not allow
+    description: >
+      A card or share link discloses fields beyond the patient's selection.
+    mitigations:
+      - lib/emergency/capability.ts
+      - lib/emergency/capability.test.ts
+
+  - id: LND-013
+    category: disclosure
+    elements:
+      - P-LOG
+      - F-15
+      - EE-SENTRY
+      - F-03
+    title: Capability tokens leak through logs and error reports
+    description: >
+      A share token written to logs or sent to Sentry lets whoever reads those
+      systems open the card.
+    mitigations:
+      - lib/logging/logger.ts
+      - lib/logging/logger.test.ts
+
+  - id: LND-014
+    category: disclosure
+    elements:
+      - P-WALLET
+      - F-16
+      - EE-PATIENT
+    title: Wallet pass exposes clinical data on a lock screen
+    description: >
+      A pass shown on a lock screen or shared from a phone reveals health data.
+    mitigations:
+      - lib/wallet-passes/passContent.ts
+      - lib/wallet-passes/passContent.test.ts
+
+  - id: LND-015
+    category: disclosure
+    elements:
+      - P-OFFLINE
+      - DS-DEVICE
+      - F-06
+      - EE-RESPONDER
+    title: Offline cache keeps fields on a shared device
+    description: >
+      A cached copy stays on a device used by others, and cache revocation is
+      not possible when offline.
+    mitigations:
+      - lib/emergency/offline-source.tsx
+      - lib/emergency/offline-source.test.ts
+    accepted_risk:
+      owner: "Privacy reviewer (named person pending)"
+      review_date: "2027-03-31"
+      rationale: >
+        Offline access is a stated patient choice (consent purpose
+        offline_caching). Cache revocation for already-cached copies is an open
+        gap tracked in issues/issue-06-card-rotation-cache-revocation.md.
+
+  - id: LND-016
+    category: disclosure
+    elements:
+      - F-13
+      - P-ANALYTICS
+      - DS-ANALYTICS
+      - DS-PHI
+    title: Replication leaks an unclassified PHI column to analytics
+    description: >
+      A new column reaches the analytics replica before anyone classifies it.
+    mitigations:
+      - lib/analytics/replica-transform.ts
+      - lib/analytics/replica-transform.test.ts
+      - lib/outbox/types.ts
+
+  - id: LND-017
+    category: disclosure
+    elements:
+      - P-PARTNER
+      - F-12
+      - EE-PARTNER
+    title: Partner receives data beyond its consent scope
+    description: >
+      Webhook payloads or API responses carry fields that the partner is not
+      entitled to receive.
+    mitigations:
+      - lib/webhooks/partner-deliveries.ts
+      - lib/outbox/types.ts
+      - lib/security/partner-keys.ts
+
+  - id: LND-018
+    category: disclosure
+    elements:
+      - EE-OPERATOR
+      - P-AUDIT
+      - F-14
+      - DS-PHI
+      - P-CHW
+      - F-11
+    title: Operators and CHWs read more PHI than their task needs
+    description: >
+      Staff with access to raw records see fields outside their purpose.
+    mitigations:
+      - lib/phi/index.ts
+      - lib/audit/explorer.ts
+      - scripts/audit-rls.mjs
+
+  - id: LND-019
+    category: disclosure
+    elements:
+      - EE-SUPABASE
+      - EE-SENTRY
+      - F-20
+      - F-15
+    title: Processors receive clinical content
+    description: >
+      Hosting or error-reporting processors receive clinical fields in
+      payloads or logs.
+    mitigations:
+      - lib/logging/logger.ts
+      - docs/compliance/dpia.md
+    accepted_risk:
+      owner: "Privacy reviewer (named person pending)"
+      review_date: "2027-03-31"
+      rationale: >
+        Supabase must hold records to serve the product. Field-level encryption
+        (lib/crypto/fields.ts) covers the stored clinical fields; processor
+        contracts are reviewed in the DPIA.
+
+  # Unawareness
+  - id: LND-020
+    category: unawareness
+    elements:
+      - EE-PATIENT
+      - P-PRIVACY-MAP
+      - F-17
+    title: Patient does not know where their data goes
+    description: >
+      Patients are unaware of processors, recipients and active flows.
+    mitigations:
+      - lib/privacy/data-map.ts
+      - lib/privacy/data-map.test.ts
+      - lib/privacy/processing-register.json
+
+  - id: LND-021
+    category: unawareness
+    elements:
+      - EE-PATIENT
+      - P-BREAKGLASS
+      - F-07
+    title: Patient is not told about break-glass access
+    description: >
+      A responder reads the record under break-glass and the patient never
+      learns of it.
+    accepted_risk:
+      owner: "Privacy reviewer (named person pending)"
+      review_date: "2027-03-31"
+      rationale: >
+        Known gap: lib/emergency/break-glass.ts is a stub with no notification
+        channel. Accepted only until a follow-up issue wires patient
+        notification. Do not treat this as mitigated.
+
+  # Non-compliance
+  - id: LND-022
+    category: non-compliance
+    elements:
+      - P-PROFILE
+      - F-01
+      - F-02
+      - P-CAPABILITY
+    title: Consent withdrawal is not applied to shares or caches
+    description: >
+      Withdrawing consent does not revoke existing share links or cached copies.
+    mitigations:
+      - lib/consent.ts
+      - lib/emergency/capability.ts
+      - lib/emergency/capability.test.ts
+
+  - id: LND-023
+    category: non-compliance
+    elements:
+      - DS-AUDIT
+      - DS-PHI
+      - P-AUDIT
+      - EE-PATIENT
+    title: Records are kept past the stated retention period
+    description: >
+      Audit rows and clinical records outlive their documented retention.
+    mitigations:
+      - scripts/check-account-deletion-policy.mjs
+      - scripts/check-account-deletion-policy.test.ts
+
+  - id: LND-024
+    category: non-compliance
+    elements:
+      - P-ATTEST
+      - EE-STELLAR
+      - F-09
+      - F-19
+    title: Cross-border ledger processing lacks a transfer assessment
+    description: >
+      Fingerprints are written to a global public network without a recorded
+      transfer basis.
+    mitigations:
+      - docs/compliance/dpia.md
+      - docs/compliance/ropa.md
+      - lib/privacy/processing-register.json
+
+  - id: LND-025
+    category: non-compliance
+    elements:
+      - P-PRIVACY-MAP
+      - EE-OPERATOR
+    title: Processing register falls behind new flows
+    description: >
+      The RoPA and patient map omit a flow that was added.
+    mitigations:
+      - scripts/generate-ropa.mjs
+      - docs/compliance/ropa.md
+      - lib/privacy/data-map.ts
+      - lib/privacy/processing-register.json
+
+  - id: LND-026
+    category: linkability
+    elements:
+      - P-LOG
+      - EE-OPERATOR
+      - P-PARTNER
+      - EE-PARTNER
+    title: Operator and partner logs link identifiers across systems
+    description: >
+      Log lines and partner records share identifiers that join across systems.
+    accepted_risk:
+      owner: "Privacy reviewer (named person pending)"
+      review_date: "2027-03-31"
+      rationale: >
+        Request identifiers are needed for incident response. Retention is
+        bounded by the operations runbooks. No patient field is logged (see
+        LND-013).

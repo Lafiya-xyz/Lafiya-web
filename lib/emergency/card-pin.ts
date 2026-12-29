@@ -8,6 +8,7 @@ import {
   timingSafeEqual,
 } from "node:crypto";
 
+import { DomainError } from "@/lib/errors/domain-error";
 import type { DisclosurePolicy } from "@/lib/supabase/types";
 
 /**
@@ -68,7 +69,7 @@ function argon2id(
 
 /** PHC-format Argon2id hash; the only form of the PIN ever persisted. */
 export async function hashCardPin(pin: string): Promise<string> {
-  if (!CARD_PIN_PATTERN.test(pin)) throw new Error("INVALID_CARD_PIN");
+  if (!CARD_PIN_PATTERN.test(pin)) throw new DomainError("INVALID_CARD_PIN");
   const salt = randomBytes(16);
   const hash = await argon2id(pin, salt, ARGON2_PARAMS);
   const { memory, passes, parallelism } = ARGON2_PARAMS;

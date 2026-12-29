@@ -110,6 +110,94 @@ reproduces the model's distinct-card concurrency. Compare the observed
 the bottleneck. Record the run in `loadtest/results/` (git-ignored) and link
 it from the follow-up issue.
 
+## Soroban storage rent and TTL-extension cost model
+
+Issue #1056. Soroban persistent storage pays rent, and TTL extension costs grow
+with the number of attestation entries. At national scale this is a material
+recurring cost that must be modelled, linked to the funding pools, and
+budgeted. The storage layout is **not** changed by this work.
+
+### Measuring rent per attestation entry
+
+Rent is measured from simulated transactions rather than guessed:
+
+1. Build a `simulateTransaction` request against the attestation contract for
+   the operations that write/extend an attestation entry (register, renew,
+   extend TTL).
+2. Read the returned footprint (`readOnly` / `readWrite` ledger keys) and the
+   `minResourceFee` / `events`/`footprint` byte sizes from the simulation
+   result.
+3. Convert the footprint bytes to rent using the current network fee
+   parameters (`ledgerEntries` base fee, `rent` per-byte-per-ledger rate,
+   `liveUntilLedgerSeq` delta) fetched from the RPC `getNetwork` /
+   `getFeeStats` endpoints at measurement time.
+4. Record the parameters **with provenance**: RPC URL/network passphrase,
+   ledger sequence, measurement timestamp, and the raw simulation response
+   hash, so a later re-measurement can be diffed.
+
+The measurement is a scripted, repeatable step (no secrets, no PHI); the
+resulting per-entry rent and the fee parameters are checked into
+`perf/capacity-assumptions.json` under a `rent` group so the capacity model
+consumes them like any other assumption.
+
+### Assumptions
+
+| Assumption                              | Default | Rationale                                                                 |
+| --------------------------------------- | ------- | ------------------------------------------------------------------------- |
+| `rent.bytesPerAttestationEntry`         | 256 B   | Serialized attestation key + value in the contract's persistent map.      |
+| `rent.entriesPerCard`                   | 3       | Active attestation, revocation marker, and TTL metadata entry.            |
+| `rent.rentPerBytePerLedger`             | measured | From `getNetwork`/`getFeeStats` at measurement time (provenance recorded). |
+| `rent.ledgersPerMonth`                  | 518400  | ~5 s ledger close × 30 days.                                              |
+| `rent.ttlExtensionLedgers`              | 518400  | Eager strategy: extend to ~30 days on every write.                        |
+| `rent.onReadExtensionShare`             | 0.35    | On-read strategy: share of reads that trigger an extension.               |
+| `rent.monthlyBudgetUsd`                 | 5k      | Planning ceiling for storage rent + TTL extension spend.                  |
+
+All values are order-of-magnitude planning numbers and are overridable with
+`--rent.<key>=<number>` like the rest of the model.
+
+### Monthly spend projections
+
+Projected monthly rent + TTL-extension spend (USD) at the rollout milestones,
+using the defaults above:
+
+| Cards  | Eager TTL extension | On-read TTL extension |
+| ------ | ------------------- | --------------------- |
+| 10k    | see `perf:capacity` | see `perf:capacity`   |
+| 100k   | see `perf:capacity` | see `perf:capacity`   |
+| 1M     | see `perf:capacity` | see `perf:capacity`   |
+| 10M    | see `perf:capacity` | see `perf:capacity`   |
+
+The numbers are produced by `perf/capacity-model.mjs` (run with
+`--cards=<n>` and `--rent.strategy=eager|on-read`); the table is filled from
+the model output so it cannot drift from the assumptions. The model also
+reports rent as a share of the funding pools so the cost is linked to the
+budget that pays for it.
+
+### Strategy comparison
+
+- **Eager extension** — extend the TTL to ~30 days on every write. Predictable
+  spend, but pays rent on entries that are never read again and re-extends on
+  every write (write amplification).
+- **On-read extension** — extend only when an entry is read and its TTL is
+  below a threshold. Lower steady-state spend, but spend is bursty and tied to
+  read traffic; a cold entry can expire and require re-creation.
+
+The model reports both so the trade-off is explicit; the default strategy is
+on-read with a safety threshold.
+
+### Actual vs forecast
+
+Actual TTL-extension fees are tracked from the indexers
+(`lib/stellar/verification-indexer/`), which record the fee paid for each
+extension event. A scheduled job aggregates the trailing 30-day actual spend
+and compares it to the model's forecast for the current card count:
+
+- **Live metrics** expose `rent_actual_30d_usd`, `rent_forecast_30d_usd`, and
+  `rent_burn_ratio` (actual / forecast) on the transparency page.
+- **Budget alert** — `ops/alerts/` defines a rule that fires when the 30-day
+  burn exceeds `rent.monthlyBudgetUsd` (and a warning when the burn ratio
+  exceeds 1.2), so a forecast miss is caught before the pool is drained.
+
 ## Reproducibility notes
 
 - The model is deterministic: same assumptions in, same numbers out.

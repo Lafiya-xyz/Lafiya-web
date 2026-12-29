@@ -24,6 +24,11 @@ import {
   resolveSeverity,
   type TimelineEntry,
 } from "./incident";
+import {
+  runAttestationDriftAudit,
+  type DriftAuditReport,
+  type DriftCategory,
+} from "../phi/attestation-drift-audit";
 
 export interface Operator {
   id: string;
@@ -48,6 +53,14 @@ export interface OpsDb {
     environment: string,
   ): Promise<TimelineEntry[]>;
   savePostmortem(id: string, markdown: string): Promise<void>;
+  /** Historical emergency card for incident review (issue #1025). */
+  emergencyCardAsOf(input: {
+    subjectId: string;
+    validAt: string;
+    recordedAt: string;
+    operatorId: string;
+    reason: string;
+  }): Promise<unknown>;
 }
 
 /** GitHub issue creation for incident declarations (issue #944). */
@@ -71,7 +84,12 @@ interface CommandDef {
   summary: string;
   args: Record<string, string>;
   plan(args: Record<string, string>): string;
-  run(db: OpsDb, args: Record<string, string>): Promise<void>;
+  /** A string return is printed after the audit event is written. */
+  run(
+    db: OpsDb,
+    args: Record<string, string>,
+    ctx: { operator: Operator; reason: string },
+  ): Promise<void | string>;
 }
 
 export const COMMANDS: Record<string, CommandDef> = {
@@ -118,7 +136,68 @@ export const COMMANDS: Record<string, CommandDef> = {
       `Would record canary decision ${a.decision} for release ${a.release} from ${a.analysis}`,
     run: (db, a) => db.recordCanaryDecision(parseCanaryDecision(a)),
   },
+  "card:as-of": {
+    summary:
+      "Render the emergency card as it stood at a past time, for incident review (issue #1025). Reads PHI; the audit event is written before the card is printed.",
+    args: {
+      subject: "Subject user id (uuid) whose card is reviewed",
+      "valid-at":
+        "ISO-8601 instant the facts must be true at, e.g. the incident time",
+      "recorded-at":
+        "ISO-8601 instant the system must have recorded them by, e.g. the card_access_events timestamp",
+    },
+    plan: (a) =>
+      `Would render the emergency card for subject ${a.subject} valid at ${a["valid-at"]} as recorded at ${a["recorded-at"]}`,
+    run: async (db, a, ctx) =>
+      JSON.stringify(
+        await db.emergencyCardAsOf({
+          subjectId: a.subject,
+          validAt: a["valid-at"],
+          recordedAt: a["recorded-at"],
+          operatorId: ctx.operator.id,
+          reason: ctx.reason,
+        }),
+        null,
+        2,
+      ),
+  },
 };
+
+/** Categories the repair command is allowed to fix automatically. */
+export const SAFE_REPAIR_CATEGORIES: DriftCategory[] = [
+  "stale_stored_hash",
+  "missing_index_entry",
+];
+
+/**
+ * Renders the PHI-free drift audit report: record IDs and categories only.
+ * Never includes names, phone numbers, or any other record content.
+ */
+export function renderDriftAuditReport(report: DriftAuditReport): string {
+  const lines = [
+    `# Attestation drift audit (${report.generatedAt})`,
+    "",
+    `Records scanned: ${report.scanned}`,
+    `On-chain sample: ${report.onChainSample}`,
+    `Unexpected discrepancies: ${report.unexpectedCount}`,
+    "",
+    "| Category | Count |",
+    "|---|---|",
+  ];
+  for (const [category, count] of Object.entries(report.counts)) {
+    lines.push(`| ${category} | ${count} |`);
+  }
+  lines.push("", "## Discrepancies", "");
+  if (report.discrepancies.length === 0) {
+    lines.push("None.");
+  } else {
+    lines.push("| Record ID | Category | Repaired |", "|---|---|---|");
+    for (const d of report.discrepancies) {
+      lines.push(`| ${d.recordId} | ${d.category} | ${d.repaired ? "yes" : "no"} |`);
+    }
+  }
+  return lines.join("\n");
+}
 
 export interface GameDayScenario {
   id: string;
@@ -407,6 +486,15 @@ export async function runCommand(
     deps.log("--decision must be promote or rollback");
     return 2;
   }
+  if (
+    command === "card:as-of" &&
+    [flags["valid-at"], flags["recorded-at"]].some(
+      (t) => Number.isNaN(Date.parse(t)),
+    )
+  ) {
+    deps.log("--valid-at and --recorded-at must be ISO-8601 timestamps");
+    return 2;
+  }
 
   const args = Object.fromEntries(
     Object.keys(def.args).map((k) => [k, flags[k]]),
@@ -423,7 +511,19 @@ export async function runCommand(
     if (scenario) deps.log(renderScenarioPlan(scenario));
     return 0;
   }
-  if (flags.execute !== "true") {    deps.log(
+  if (flags.execute !== "true") {
+    if (command === "attestation:drift-audit") {
+      const report = await deps.db.runDriftAudit({
+        repair: false,
+        sampleSize: args.sample ? Number(args.sample) : undefined,
+      });
+      deps.log(renderDriftAuditReport(report));
+      deps.log(
+        `[dry-run] ${plan} (env=${flags.env}). Re-run with --execute to apply.`,
+      );
+      return 0;
+    }
+    deps.log(
       `[dry-run] ${plan} (env=${flags.env}). Re-run with --execute to apply.`,
     );
     return 0;
@@ -436,7 +536,12 @@ export async function runCommand(
   }
 
   const operator = await deps.authenticate();
-  await def.run(deps.db, args);
+  const output = await def.run(deps.db, args, {
+    operator,
+    reason: flags.reason,
+  });
+  // Audit before any read output is shown: if the audit write fails, the
+  // PHI is never printed.
   await deps.db.audit({
     actor: operator.id,
     command,
@@ -444,6 +549,7 @@ export async function runCommand(
     reason: flags.reason,
     environment: flags.env,
   });
+  if (typeof output === "string") deps.log(output);
   deps.log(`[executed] ${plan.replace(/^Would /, "")} (actor=${operator.id})`);
   return 0;
 }
@@ -516,6 +622,22 @@ export function supabaseDeps(): RunDeps {
             deploy_marker: d.deployMarker,
           }),
         ),
+      emergencyCardAsOf: async (input) => {
+        // PHI is read only through lib/phi (ADR-0012). It is loaded lazily:
+        // its "@/" imports resolve under the Next/Vitest toolchain, not under
+        // a bare `node lib/ops/cli.ts`, so other commands must not depend on it.
+        const { getEmergencyEnvelopeAsOf } = await import("@/lib/phi");
+        // authenticate() has already required role=admin and aal2.
+        return getEmergencyEnvelopeAsOf(
+          input.subjectId,
+          { validAt: input.validAt, recordedAt: input.recordedAt },
+          {
+            operatorId: input.operatorId,
+            role: "admin",
+            reason: input.reason,
+          },
+        );
+      },
       audit: (e) =>
         check(
           db().from("operator_audit_log").insert({
@@ -526,6 +648,11 @@ export function supabaseDeps(): RunDeps {
             environment: e.environment,
           }),
         ),
+      runDriftAudit: (options) =>
+        runAttestationDriftAudit({
+          repair: options.repair,
+          sampleSize: options.sampleSize,
+        }),
     },
   };
 }
@@ -559,7 +686,9 @@ function dryRunDeps(): RunDeps {
       resetRateLimit: refuse,
       setFlag: refuse,
       recordCanaryDecision: refuse,
+      emergencyCardAsOf: refuse,
       audit: refuse,
+      runDriftAudit: refuse,
     },
   };
 }

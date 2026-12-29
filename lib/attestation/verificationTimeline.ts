@@ -16,7 +16,50 @@ export type AttestationEvent = {
   verifierOrganization?: string | null;
   /** Indexed events may lag the ledger; false while not yet confirmed. */
   indexed?: boolean;
+  /** Ledger close time (ISO-8601) of the ledger that included this event. */
+  ledgerCloseTime?: string | null;
+  /** Expiry (ISO-8601) judged against ledger time, when known. */
+  expiresAt?: string | null;
 };
+
+/**
+ * Time authority for timeline decisions.
+ *
+ * On-chain validity (expiry, ledger ordering) is judged by ledger time; the
+ * server clock is only used for off-chain policy and is bounded by an explicit
+ * skew budget. When the RPC's latest ledger is older than the lag budget the
+ * timeline fails closed and reports a pending state instead of "verified".
+ */
+export type TimelineClock = {
+  /** Server wall-clock time, ISO-8601. */
+  now: () => string;
+  /** Latest ledger close time reported by RPC, ISO-8601, or null if unknown. */
+  latestLedgerCloseTime: string | null;
+  /** Maximum tolerated lag between server time and latest ledger close time. */
+  maxLedgerLagMs?: number;
+};
+
+export const DEFAULT_MAX_LEDGER_LAG_MS = 30_000;
+
+function parseTime(value: string | null | undefined): number | null {
+  if (!value) return null;
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : null;
+}
+
+/**
+ * True when the latest ledger close time is missing or lags server time by
+ * more than the skew budget, meaning ledger-time decisions cannot be trusted.
+ */
+export function isLedgerLagging(
+  clock: TimelineClock,
+  maxLedgerLagMs: number = clock.maxLedgerLagMs ?? DEFAULT_MAX_LEDGER_LAG_MS,
+): boolean {
+  const ledgerMs = parseTime(clock.latestLedgerCloseTime);
+  const nowMs = parseTime(clock.now());
+  if (ledgerMs === null || nowMs === null) return true;
+  return nowMs - ledgerMs > maxLedgerLagMs;
+}
 
 export type RecordRevision = { version: number; at: string };
 
@@ -65,6 +108,7 @@ export function buildVerificationTimeline(
   revisions: RecordRevision[],
   policy: VerifierDisplayPolicy,
   locale = "en",
+  clock?: TimelineClock,
 ): TimelineEntry[] {
   const messages = TRANSITION_MESSAGES[locale] ?? TRANSITION_MESSAGES.en;
   const entry = (
@@ -81,20 +125,40 @@ export function buildVerificationTimeline(
     canRequestReverification: type === "stale_after_edit",
   });
 
+  // Without a clock we cannot judge ledger time, so fail closed: every
+  // attestation is reported as pending rather than "verified".
+  const ledgerLagging = clock ? isLedgerLagging(clock) : true;
+  const ledgerNowMs = clock ? parseTime(clock.latestLedgerCloseTime) : null;
+
+  const isExpiredByLedgerTime = (event: AttestationEvent): boolean => {
+    const expiresMs = parseTime(event.expiresAt);
+    if (expiresMs === null) return false;
+    if (ledgerNowMs === null) return true; // fail closed
+    return ledgerNowMs >= expiresMs;
+  };
+
   const entries: TimelineEntry[] = events.map((event) => {
     const verifier = displayVerifier(event, policy);
     if (event.indexed === false)
       return entry("pending_index", event.at, event.recordVersion, verifier);
-    return entry(
-      event.kind === "attested" ? "verified" : "revoked",
-      event.at,
-      event.recordVersion,
-      verifier,
-    );
+    if (event.kind === "attested") {
+      // Fail closed when ledger time is unavailable/lagging or the attestation
+      // is at/after expiry in ledger time.
+      if (ledgerLagging || isExpiredByLedgerTime(event))
+        return entry("pending_index", event.at, event.recordVersion, verifier);
+      return entry("verified", event.at, event.recordVersion, verifier);
+    }
+    return entry("revoked", event.at, event.recordVersion, verifier);
   });
 
   const lastAttested = events
-    .filter((e) => e.kind === "attested" && e.indexed !== false)
+    .filter(
+      (e) =>
+        e.kind === "attested" &&
+        e.indexed !== false &&
+        !ledgerLagging &&
+        !isExpiredByLedgerTime(e),
+    )
     .sort((a, b) => b.at.localeCompare(a.at))[0];
   if (lastAttested) {
     const staleRevision = revisions
