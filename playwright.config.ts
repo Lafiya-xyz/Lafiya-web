@@ -43,6 +43,25 @@ export default defineConfig({
   projects: [
     { name: "chromium", use: { ...devices["Desktop Chrome"] } },
     {
+      // Storage-partitioning / partner-embedding matrix (#1071). Runs with
+      // default privacy settings on all three engines so partitioned cookies,
+      // service-worker registration and offline reads are exercised in
+      // embedded (iframe), popup and SMART launch contexts.
+      name: "chromium-partner",
+      testMatch: /partner-embedding\/.*\.spec\.ts/,
+      use: { ...devices["Desktop Chrome"] },
+    },
+    {
+      name: "webkit-partner",
+      testMatch: /partner-embedding\/.*\.spec\.ts/,
+      use: { ...devices["Desktop Safari"] },
+    },
+    {
+      name: "firefox-partner",
+      testMatch: /partner-embedding\/.*\.spec\.ts/,
+      use: { ...devices["Desktop Firefox"] },
+    },
+    {
       name: "forced-colors",
       testMatch: /forced-colors\/.*\.spec\.ts/,
       use: {

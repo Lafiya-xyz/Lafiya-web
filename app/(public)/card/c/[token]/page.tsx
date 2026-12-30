@@ -98,6 +98,7 @@ async function renderFromBackupCopy(token: string) {
         <EmergencyCardContent
           card={read.record.card}
           authorizationKind="capability"
+          signedAt={new Date().toISOString()}
           pinGate={null}
         />
       </>
@@ -193,6 +194,7 @@ export default async function CapabilityCardPage({
           : gatedCard
       }
       authorizationKind="capability"
+      signedAt={new Date().toISOString()}
       pinGate={
         pinGate.withheld.length > 0 ? (
           <CardPinForm

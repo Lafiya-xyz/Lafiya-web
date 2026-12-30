@@ -111,12 +111,47 @@ export interface ManualLegalRequestInput {
   note?: string;
 }
 
+/**
+ * Aggregate liquidity forecast metrics for the public transparency view.
+ * Per-pool (per-funder) figures are intentionally excluded here: they are
+ * confidential and only exposed to admins via the payout indexer.
+ */
+export interface LiquidityForecastSummary {
+  /** ISO date the forecast was produced. */
+  asOf: string;
+  /** Committed liability (held + approved payouts) in minor units. */
+  committedLiabilityCents: number;
+  /** Expected liability (pending verifications × conversion × rate card). */
+  expectedLiabilityCents: number;
+  /** Projected days until pool depletion, or null if not depleting. */
+  projectedDepletionDays: number | null;
+  /** Lower bound of the depletion confidence band (days), if depleting. */
+  depletionBandLowDays: number | null;
+  /** Upper bound of the depletion confidence band (days), if depleting. */
+  depletionBandHighDays: number | null;
+  /** Whether the "projected depletion within 14 days" alert fired. */
+  depletionAlert: boolean;
+  /** Documented back-test error of the forecast model. */
+  backtest: {
+    /** Mean absolute percentage error (0-1 scale). */
+    mape: number;
+    /** Mean absolute error in minor units per day. */
+    maeCents: number;
+    /** Number of historical days used for back-testing. */
+    windowDays: number;
+    /** Human-readable description of the back-test methodology. */
+    methodology: string;
+  };
+}
+
 export interface ManualInputs {
   quarter: string;
   /** Legal requests that are not captured by automated logs. */
   legalRequests: ManualLegalRequestInput[];
   /** Free-form notes for the report. */
   notes?: string[];
+  /** Optional aggregate liquidity forecast summary (no per-pool data). */
+  liquidityForecast?: LiquidityForecastSummary;
 }
 
 export interface ReportSnapshot {
@@ -164,6 +199,7 @@ export interface ReportAggregates {
     totalCents: number;
     currency: string;
   };
+  liquidityForecast?: LiquidityForecastSummary;
 }
 
 // ---------------------------------------------------------------------------
@@ -256,6 +292,25 @@ export function aggregate(
       totalCents,
       currency,
     },
+    ...(manual.liquidityForecast
+      ? {
+          liquidityForecast: {
+            asOf: manual.liquidityForecast.asOf,
+            committedLiabilityCents: manual.liquidityForecast.committedLiabilityCents,
+            expectedLiabilityCents: manual.liquidityForecast.expectedLiabilityCents,
+            projectedDepletionDays: manual.liquidityForecast.projectedDepletionDays,
+            depletionBandLowDays: manual.liquidityForecast.depletionBandLowDays,
+            depletionBandHighDays: manual.liquidityForecast.depletionBandHighDays,
+            depletionAlert: manual.liquidityForecast.depletionAlert,
+            backtest: {
+              mape: manual.liquidityForecast.backtest.mape,
+              maeCents: manual.liquidityForecast.backtest.maeCents,
+              windowDays: manual.liquidityForecast.backtest.windowDays,
+              methodology: manual.liquidityForecast.backtest.methodology,
+            },
+          },
+        }
+      : {}),
   };
 }
 
@@ -357,6 +412,49 @@ export function renderMarkdown(snapshot: ReportSnapshot): string {
     `Total funding: **${formatMoney(aggregates.funding.totalCents, aggregates.funding.currency)}**`,
   );
   lines.push('');
+
+  // Liquidity forecast (aggregate only; per-pool figures are admin-only)
+  if (aggregates.liquidityForecast) {
+    const lf = aggregates.liquidityForecast;
+    lines.push('## Incentive Pool Liquidity Forecast');
+    lines.push('');
+    lines.push(`_As of: ${lf.asOf}_`);
+    lines.push('');
+    lines.push(
+      'Aggregate figures only. Per-funder pool forecasts are confidential and ' +
+        'available to administrators through the payout indexer.',
+    );
+    lines.push('');
+    lines.push('| Metric | Value |');
+    lines.push('| --- | --- |');
+    lines.push(
+      `| Committed liability (held + approved) | ${formatMoney(lf.committedLiabilityCents, aggregates.funding.currency)} |`,
+    );
+    lines.push(
+      `| Expected liability (pending verifications) | ${formatMoney(lf.expectedLiabilityCents, aggregates.funding.currency)} |`,
+    );
+    if (lf.projectedDepletionDays === null) {
+      lines.push('| Projected depletion | not projected within horizon |');
+    } else {
+      const band =
+        lf.depletionBandLowDays !== null && lf.depletionBandHighDays !== null
+          ? ` (band ${lf.depletionBandLowDays}–${lf.depletionBandHighDays} days)`
+          : '';
+      lines.push(`| Projected depletion | ${lf.projectedDepletionDays} days${band} |`);
+    }
+    lines.push(`| Depletion alert (≤14 days) | ${lf.depletionAlert ? '**fired**' : 'no'} |`);
+    lines.push('');
+    lines.push('### Forecast Back-Test');
+    lines.push('');
+    lines.push(
+      `Back-test error over ${lf.backtest.windowDays} historical days: ` +
+        `MAPE **${(lf.backtest.mape * 100).toFixed(1)}%**, ` +
+        `MAE **${formatMoney(lf.backtest.maeCents, aggregates.funding.currency)}** per day.`,
+    );
+    lines.push('');
+    lines.push(`Methodology: ${lf.backtest.methodology}`);
+    lines.push('');
+  }
 
   if (snapshot.sources.manual.notes && snapshot.sources.manual.notes.length > 0) {
     lines.push('## Notes');

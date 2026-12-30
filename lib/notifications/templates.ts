@@ -186,6 +186,26 @@ const TEMPLATES: TemplateMap = {
   },
 
   /**
+   * Sent when a payout settles (issue #1064).
+   * Variables: {amount_usdc}, {amount_ngn}, {fx_timestamp_utc}, {period},
+   * {short_link}. Never includes the CHW's name or phone number.
+   */
+  "payout.settled": {
+    en: {
+      body: "Lafiya payout settled: {amount_usdc} USDC (~NGN {amount_ngn} at {fx_timestamp_utc} UTC) for {period}. Verify: {short_link}",
+    },
+    ha: {
+      body: "An biya kuɗin Lafiya: {amount_usdc} USDC (~NGN {amount_ngn} a {fx_timestamp_utc} UTC) na {period}. Tabbatar: {short_link}",
+    },
+    ig: {
+      body: "Ekwuola ụgwọ Lafiya: {amount_usdc} USDC (~NGN {amount_ngn} na {fx_timestamp_utc} UTC) maka {period}. Nyochaa: {short_link}",
+    },
+    yo: {
+      body: "A ti san owó Lafiya: {amount_usdc} USDC (~NGN {amount_ngn} ní {fx_timestamp_utc} UTC) fún {period}. Ṣàyẹ̀wò: {short_link}",
+    },
+  },
+
+  /**
    * Sent to a CHW when a payout batch is scheduled, telling them when to
    * expect funds in their account (issue #1063).
    * Variables: {expected_date} (business-day date, e.g. "Mon, 3 Feb 2025"),
@@ -257,6 +277,8 @@ export const SMS_SEGMENT_BUDGETS: Record<TemplateId, number> = {
   "emergency.card_accessed": 2,
   "chw.verification_complete": 2,
   "chw.reattestation_requested": 2,
+  "chw.visit_feedback_request": 2,
+  "payout.settled": 2,
   "payout.expected_arrival": 2,
 };
 

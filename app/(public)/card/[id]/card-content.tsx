@@ -156,6 +156,7 @@ export function EmergencyCardContent({
   pinGate,
   isOwner = false,
   signedPhotoUrl,
+  signedAt,
 }: {
   card: EmergencyCardRow;
   authorizationKind: "legacy" | "capability";
@@ -166,6 +167,8 @@ export function EmergencyCardContent({
   isOwner?: boolean;
   /** Issue #631: the PIN entry form, shown when fields are PIN-gated. */
   pinGate?: ReactNode;
+  /** Issue #1070: server time this card was rendered; anchors offline expiry. */
+  signedAt?: string;
 }) {
   const locale = labelLocale ?? negotiateLabelLocale(acceptLanguage);
   const t = GLOSSARY[locale];
@@ -476,6 +479,7 @@ export function EmergencyCardContent({
         <OfflineEnvelopeSource
           card={card}
           authorizationKind={authorizationKind}
+          signedAt={signedAt}
         />
       </main>
     </>

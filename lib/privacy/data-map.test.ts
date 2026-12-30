@@ -15,6 +15,7 @@ import {
 const OPTIONAL_CLASSES = [
   "account_updates",
   "reminders",
+  "payout_settled",
 ] as const;
 
 function facts(overrides: Partial<PatientFacts> & { channels?: NotificationPreferences["channels"] } = {}): PatientFacts {

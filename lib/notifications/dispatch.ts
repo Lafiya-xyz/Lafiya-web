@@ -50,6 +50,17 @@ export const CRITICAL_EVENTS: ReadonlySet<SecurityEventType> = new Set([
 export interface NotificationPreferences {
   /** Event types the user has explicitly disabled. */
   disabled?: Partial<Record<SecurityEventType, boolean>>;
+  /** Whether the user has opted out of payout settlement receipts. */
+  payoutReceipts?: boolean;
+  /**
+   * Quiet hours in the user's local time, expressed as minutes since
+   * midnight (UTC-based clock of the recipient). Non-mandatory notifications
+   * are deferred while inside this window.
+   */
+  quietHours?: {
+    startMinute: number;
+    endMinute: number;
+  };
 }
 
 /**
@@ -176,6 +187,97 @@ export function shouldNotify(
 ): boolean {
   if (CRITICAL_EVENTS.has(eventType)) return true;
   return !preferences.disabled?.[eventType];
+}
+
+/**
+ * Whether the given instant falls inside the recipient's quiet hours window.
+ * Supports windows that wrap past midnight (e.g. 22:00 -> 06:00).
+ */
+export function isQuietHour(
+  at: Date,
+  preferences: NotificationPreferences = {},
+): boolean {
+  const window = preferences.quietHours;
+  if (!window) return false;
+  const minute = at.getUTCHours() * 60 + at.getUTCMinutes();
+  const { startMinute, endMinute } = window;
+  if (startMinute === endMinute) return false;
+  if (startMinute < endMinute) {
+    return minute >= startMinute && minute < endMinute;
+  }
+  return minute >= startMinute || minute < endMinute;
+}
+
+/**
+ * Whether a payout settlement receipt should be sent given preferences.
+ * Payout receipts are non-mandatory and can be opted out of.
+ */
+export function shouldNotifyPayout(
+  preferences: NotificationPreferences = {},
+): boolean {
+  return preferences.payoutReceipts !== false;
+}
+
+export interface PayoutSettlementEvent {
+  /** Stable id used for idempotent dispatch (e.g. settlement/transaction id). */
+  eventId: string;
+  /** CHW the payout is addressed to. */
+  userId: string;
+  settledAt: Date;
+}
+
+/**
+ * Deterministic idempotency key for payout settlement receipts so indexer
+ * replays and retries never produce duplicate SMS.
+ */
+export function payoutIdempotencyKey(event: PayoutSettlementEvent): string {
+  return createHash("sha256")
+    .update(`payout.settled:${event.userId}:${event.eventId}`)
+    .digest("hex");
+}
+
+export interface PayoutSmsSender {
+  /**
+   * Send the localized SMS receipt. Implementations must be idempotent on
+   * `idempotencyKey` so retries never send duplicates.
+   */
+  send(entry: {
+    idempotencyKey: string;
+    userId: string;
+    eventId: string;
+    settledAt: Date;
+  }): Promise<void>;
+}
+
+export interface PayoutDispatchResult {
+  sent: boolean;
+  deferred: boolean;
+  reason?: "opted_out" | "quiet_hours";
+}
+
+/**
+ * Dispatch a payout settlement receipt. Honors opt-outs and quiet hours, and
+ * always uses the deterministic idempotency key so retries never duplicate.
+ */
+export async function dispatchPayoutSettlement(
+  event: PayoutSettlementEvent,
+  sender: PayoutSmsSender,
+  preferences: NotificationPreferences = {},
+  now: Date = new Date(),
+): Promise<PayoutDispatchResult> {
+  if (!shouldNotifyPayout(preferences)) {
+    return { sent: false, deferred: false, reason: "opted_out" };
+  }
+  if (isQuietHour(now, preferences)) {
+    return { sent: false, deferred: true, reason: "quiet_hours" };
+  }
+  await sender.send({
+    idempotencyKey: payoutIdempotencyKey(event),
+    userId: event.userId,
+    eventId: event.eventId,
+    settledAt: event.settledAt,
+  });
+  return { sent: true, deferred: false };
 }
 
 /**

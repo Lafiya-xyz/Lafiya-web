@@ -329,3 +329,471 @@ export function buildPoolUsage(
       };
     });
 }
+
+/* -------------------------------------------------------------------------- */
+/* Treasury liquidity forecasting (issue #1065)                               */
+/* -------------------------------------------------------------------------- */
+
+/** A payout that has been held (challenge window) or approved but not yet paid. */
+export interface CommittedLiability {
+  obligationId: string;
+  poolId: string | null;
+  amountStroops: bigint;
+  status: "held" | "approved";
+}
+
+/** A pending verification that may convert into a payout. */
+export interface PendingVerification {
+  visitRequestId: string;
+  poolId: string | null;
+  programme: string | null;
+  region: string | null;
+  /** ISO timestamp the verification entered the pipeline. */
+  requestedAt: string;
+}
+
+/** Rate card: stroops payable per converted verification. */
+export interface RateCard {
+  /** Default stroops per verification when no programme-specific rate exists. */
+  defaultStroops: bigint;
+  /** Optional per-programme overrides. */
+  byProgramme?: Record<string, bigint>;
+}
+
+export interface HistoricDay {
+  /** UTC day, `YYYY-MM-DD`. */
+  day: string;
+  inflowStroops: bigint;
+  outflowStroops: bigint;
+  /** Verifications requested that day (denominator for conversion rate). */
+  verificationsRequested: number;
+  /** Verifications that converted to a payout that day. */
+  verificationsConverted: number;
+}
+
+export interface ForecastConfig {
+  /** Number of UTC days to forecast forward. */
+  horizonDays: number;
+  /** Rolling window (days) used for the rate estimate. */
+  rollingWindowDays?: number;
+  /** Number of trailing days used to back-test the model. */
+  backtestDays?: number;
+  /** Confidence band half-width in standard deviations (default 1.96). */
+  zScore?: number;
+  /** Alert when projected depletion falls within this many days. */
+  depletionAlertDays?: number;
+  /** ISO timestamp the forecast is anchored at (defaults to now). */
+  asOf?: string;
+}
+
+export interface DailyForecastPoint {
+  day: string;
+  /** Days ahead from the anchor day (0 = anchor day). */
+  dayOffset: number;
+  inflowStroops: bigint;
+  outflowStroops: bigint;
+  /** Lower/upper confidence bounds on net outflow (outflow - inflow). */
+  netOutflowLowStroops: bigint;
+  netOutflowHighStroops: bigint;
+  /** Projected pool balance at end of day (aggregate or per-pool). */
+  projectedBalanceStroops: bigint;
+}
+
+export interface BacktestMetrics {
+  /** Number of days evaluated. */
+  daysEvaluated: number;
+  /** Mean absolute error of daily outflow, in stroops. */
+  outflowMaeStroops: bigint;
+  /** Mean absolute percentage error of daily outflow (0..1), null if undefined. */
+  outflowMape: number | null;
+  /** Mean absolute error of daily inflow, in stroops. */
+  inflowMaeStroops: bigint;
+  /** Mean absolute percentage error of daily inflow (0..1), null if undefined. */
+  inflowMape: number | null;
+}
+
+export interface PoolLiquidityForecast {
+  poolId: string;
+  funderName: string;
+  balanceStroops: bigint;
+  committedLiabilityStroops: bigint;
+  expectedLiabilityStroops: bigint;
+  /** Balance minus committed and expected liability. */
+  availableStroops: bigint;
+  /** First day offset at which projected balance goes negative, or null. */
+  depletionDayOffset: number | null;
+  /** ISO day of projected depletion, or null. */
+  depletionDay: string | null;
+  /** True when depletion is projected within the alert window. */
+  depletionAlert: boolean;
+  daily: DailyForecastPoint[];
+}
+
+export interface LiquidityForecast {
+  asOf: string;
+  horizonDays: number;
+  conversionRate: number;
+  committedLiabilityStroops: bigint;
+  expectedLiabilityStroops: bigint;
+  aggregate: PoolLiquidityForecast;
+  perPool: PoolLiquidityForecast[];
+  backtest: BacktestMetrics;
+}
+
+export interface LiquidityForecastInput {
+  pools: FunderPool[];
+  /** Stroops already charged per pool (from the pool ledger). */
+  spentByPool?: Record<string, bigint>;
+  committed: CommittedLiability[];
+  pending: PendingVerification[];
+  rateCard: RateCard;
+  history: HistoricDay[];
+  config: ForecastConfig;
+}
+
+const MS_PER_DAY = 86_400_000;
+
+function utcDay(ms: number): string {
+  return new Date(ms).toISOString().slice(0, 10);
+}
+
+function dayStartMs(day: string): number {
+  const ms = Date.parse(`${day}T00:00:00.000Z`);
+  if (Number.isNaN(ms)) throw new Error(`invalid day: ${day}`);
+  return ms;
+}
+
+function addDays(day: string, offset: number): string {
+  return utcDay(dayStartMs(day) + offset * MS_PER_DAY);
+}
+
+function roundStroops(value: number): bigint {
+  if (!Number.isFinite(value)) return 0n;
+  return BigInt(Math.round(value));
+}
+
+function rateForProgramme(rateCard: RateCard, programme: string | null): bigint {
+  if (programme !== null && rateCard.byProgramme?.[programme] !== undefined) {
+    return rateCard.byProgramme[programme];
+  }
+  return rateCard.defaultStroops;
+}
+
+/**
+ * Historic conversion rate: converted / requested across the supplied history.
+ * Falls back to 0 when there is no history.
+ */
+export function historicConversionRate(history: HistoricDay[]): number {
+  let requested = 0;
+  let converted = 0;
+  for (const day of history) {
+    requested += day.verificationsRequested;
+    converted += day.verificationsConverted;
+  }
+  if (requested <= 0) return 0;
+  return Math.min(1, Math.max(0, converted / requested));
+}
+
+/** Committed liability: sum of held and approved payouts, per pool and total. */
+export function computeCommittedLiability(committed: CommittedLiability[]): {
+  total: bigint;
+  byPool: Record<string, bigint>;
+} {
+  let total = 0n;
+  const byPool: Record<string, bigint> = {};
+  for (const item of committed) {
+    if (item.status !== "held" && item.status !== "approved") continue;
+    if (item.amountStroops < 0n) {
+      throw new Error(`negative committed liability for ${item.obligationId}`);
+    }
+    total += item.amountStroops;
+    if (item.poolId !== null) {
+      byPool[item.poolId] = (byPool[item.poolId] ?? 0n) + item.amountStroops;
+    }
+  }
+  return { total, byPool };
+}
+
+/**
+ * Expected liability: pending verifications × historic conversion rate × rate
+ * card. Uses the per-programme rate when available.
+ */
+export function computeExpectedLiability(
+  pending: PendingVerification[],
+  conversionRate: number,
+  rateCard: RateCard,
+): { total: bigint; byPool: Record<string, bigint> } {
+  let total = 0n;
+  const byPool: Record<string, bigint> = {};
+  for (const item of pending) {
+    const rate = rateForProgramme(rateCard, item.programme);
+    const expected = roundStroops(Number(rate) * conversionRate);
+    total += expected;
+    if (item.poolId !== null) {
+      byPool[item.poolId] = (byPool[item.poolId] ?? 0n) + expected;
+    }
+  }
+  return { total, byPool };
+}
+
+interface DailyRates {
+  inflow: number;
+  outflow: number;
+  inflowStd: number;
+  outflowStd: number;
+}
+
+/**
+ * Rolling-rate estimate with a simple weekday seasonality factor. The rate is
+ * the mean of the trailing window; seasonality is the ratio of the mean for
+ * that weekday to the overall mean (clamped to [0.5, 1.5]).
+ */
+function estimateDailyRates(history: HistoricDay[], windowDays: number): DailyRates {
+  const sorted = [...history].sort((a, b) => compareStrings(a.day, b.day));
+  const window = sorted.slice(-Math.max(1, windowDays));
+  if (window.length === 0) {
+    return { inflow: 0, outflow: 0, inflowStd: 0, outflowStd: 0 };
+  }
+  const mean = (values: number[]): number =>
+    values.reduce((acc, v) => acc + v, 0) / values.length;
+  const std = (values: number[], m: number): number => {
+    if (values.length < 2) return 0;
+    const variance = values.reduce((acc, v) => acc + (v - m) ** 2, 0) / (values.length - 1);
+    return Math.sqrt(variance);
+  };
+
+  const inflows = window.map((d) => Number(d.inflowStroops));
+  const outflows = window.map((d) => Number(d.outflowStroops));
+  const inflowMean = mean(inflows);
+  const outflowMean = mean(outflows);
+
+  return {
+    inflow: inflowMean,
+    outflow: outflowMean,
+    inflowStd: std(inflows, inflowMean),
+    outflowStd: std(outflows, outflowMean),
+  };
+}
+
+function weekdayFactor(history: HistoricDay[], weekday: number, field: "inflowStroops" | "outflowStroops"): number {
+  if (history.length === 0) return 1;
+  let overallSum = 0;
+  let weekdaySum = 0;
+  let weekdayCount = 0;
+  for (const day of history) {
+    const value = Number(day[field]);
+    overallSum += value;
+    if (new Date(dayStartMs(day.day)).getUTCDay() === weekday) {
+      weekdaySum += value;
+      weekdayCount += 1;
+    }
+  }
+  const overallMean = overallSum / history.length;
+  if (overallMean <= 0 || weekdayCount === 0) return 1;
+  const weekdayMean = weekdaySum / weekdayCount;
+  const factor = weekdayMean / overallMean;
+  return Math.min(1.5, Math.max(0.5, factor));
+}
+
+/**
+ * Back-tests the rolling-rate model on the trailing `backtestDays` of history:
+ * for each day, the model is fit on the preceding window and compared to the
+ * actual inflow/outflow.
+ */
+export function backtestForecast(
+  history: HistoricDay[],
+  windowDays: number,
+  backtestDays: number,
+): BacktestMetrics {
+  const sorted = [...history].sort((a, b) => compareStrings(a.day, b.day));
+  const evalDays = Math.min(backtestDays, Math.max(0, sorted.length - 1));
+  if (evalDays <= 0) {
+    return {
+      daysEvaluated: 0,
+      outflowMaeStroops: 0n,
+      outflowMape: null,
+      inflowMaeStroops: 0n,
+      inflowMape: null,
+    };
+  }
+  const start = sorted.length - evalDays;
+  let outflowAbsErr = 0;
+  let inflowAbsErr = 0;
+  let outflowPctSum = 0;
+  let inflowPctSum = 0;
+  let outflowPctCount = 0;
+  let inflowPctCount = 0;
+
+  for (let i = start; i < sorted.length; i += 1) {
+    const train = sorted.slice(Math.max(0, i - windowDays), i);
+    const rates = estimateDailyRates(train, windowDays);
+    const actual = sorted[i];
+    const weekday = new Date(dayStartMs(actual.day)).getUTCDay();
+    const predictedOutflow = rates.outflow * weekdayFactor(train, weekday, "outflowStroops");
+    const predictedInflow = rates.inflow * weekdayFactor(train, weekday, "inflowStroops");
+    const actualOutflow = Number(actual.outflowStroops);
+    const actualInflow = Number(actual.inflowStroops);
+
+    outflowAbsErr += Math.abs(predictedOutflow - actualOutflow);
+    inflowAbsErr += Math.abs(predictedInflow - actualInflow);
+    if (actualOutflow > 0) {
+      outflowPctSum += Math.abs(predictedOutflow - actualOutflow) / actualOutflow;
+      outflowPctCount += 1;
+    }
+    if (actualInflow > 0) {
+      inflowPctSum += Math.abs(predictedInflow - actualInflow) / actualInflow;
+      inflowPctCount += 1;
+    }
+  }
+
+  return {
+    daysEvaluated: evalDays,
+    outflowMaeStroops: roundStroops(outflowAbsErr / evalDays),
+    outflowMape: outflowPctCount > 0 ? outflowPctSum / outflowPctCount : null,
+    inflowMaeStroops: roundStroops(inflowAbsErr / evalDays),
+    inflowMape: inflowPctCount > 0 ? inflowPctSum / inflowPctCount : null,
+  };
+}
+
+function buildPoolForecast(params: {
+  poolId: string;
+  funderName: string;
+  balanceStroops: bigint;
+  committedStroops: bigint;
+  expectedStroops: bigint;
+  anchorDay: string;
+  horizonDays: number;
+  rates: DailyRates;
+  history: HistoricDay[];
+  zScore: number;
+  depletionAlertDays: number;
+}): PoolLiquidityForecast {
+  const {
+    poolId,
+    funderName,
+    balanceStroops,
+    committedStroops,
+    expectedStroops,
+    anchorDay,
+    horizonDays,
+    rates,
+    history,
+    zScore,
+    depletionAlertDays,
+  } = params;
+
+  const available = balanceStroops - committedStroops - expectedStroops;
+  const daily: DailyForecastPoint[] = [];
+  let running = available;
+  let depletionDayOffset: number | null = null;
+
+  for (let offset = 0; offset < horizonDays; offset += 1) {
+    const day = addDays(anchorDay, offset);
+    const weekday = new Date(dayStartMs(day)).getUTCDay();
+    const inflow = rates.inflow * weekdayFactor(history, weekday, "inflowStroops");
+    const outflow = rates.outflow * weekdayFactor(history, weekday, "outflowStroops");
+    const netOutflow = outflow - inflow;
+    const netStd = Math.sqrt(rates.outflowStd ** 2 + rates.inflowStd ** 2);
+    const low = netOutflow - zScore * netStd;
+    const high = netOutflow + zScore * netStd;
+
+    running -= roundStroops(netOutflow);
+    if (depletionDayOffset === null && running < 0n) {
+      depletionDayOffset = offset;
+    }
+
+    daily.push({
+      day,
+      dayOffset: offset,
+      inflowStroops: roundStroops(inflow),
+      outflowStroops: roundStroops(outflow),
+      netOutflowLowStroops: roundStroops(low),
+      netOutflowHighStroops: roundStroops(high),
+      projectedBalanceStroops: running,
+    });
+  }
+
+  return {
+    poolId,
+    funderName,
+    balanceStroops,
+    committedLiabilityStroops: committedStroops,
+    expectedLiabilityStroops: expectedStroops,
+    availableStroops: available,
+    depletionDayOffset,
+    depletionDay: depletionDayOffset === null ? null : addDays(anchorDay, depletionDayOffset),
+    depletionAlert: depletionDayOffset !== null && depletionDayOffset <= depletionAlertDays,
+    daily,
+  };
+}
+
+/**
+ * Forecasts treasury liquidity at daily granularity with confidence bands,
+ * per funder pool and in aggregate. Pure function of its inputs.
+ */
+export function forecastLiquidity(input: LiquidityForecastInput): LiquidityForecast {
+  const { pools, committed, pending, rateCard, history, config } = input;
+  const horizonDays = Math.max(1, config.horizonDays);
+  const windowDays = config.rollingWindowDays ?? 14;
+  const backtestDays = config.backtestDays ?? 14;
+  const zScore = config.zScore ?? 1.96;
+  const depletionAlertDays = config.depletionAlertDays ?? 14;
+  const asOfMs = config.asOf ? Date.parse(config.asOf) : Date.now();
+  if (Number.isNaN(asOfMs)) throw new Error(`invalid asOf: ${config.asOf}`);
+  const anchorDay = utcDay(asOfMs);
+
+  const conversionRate = historicConversionRate(history);
+  const committedTotals = computeCommittedLiability(committed);
+  const expectedTotals = computeExpectedLiability(pending, conversionRate, rateCard);
+  const rates = estimateDailyRates(history, windowDays);
+
+  const perPool: PoolLiquidityForecast[] = [...pools]
+    .sort((a, b) => compareStrings(a.id, b.id))
+    .map((pool) => {
+      const spent = input.spentByPool?.[pool.id] ?? pool.spentStroops;
+      const balance = pool.fundedStroops - spent;
+      return buildPoolForecast({
+        poolId: pool.id,
+        funderName: pool.funderName,
+        balanceStroops: balance,
+        committedStroops: committedTotals.byPool[pool.id] ?? 0n,
+        expectedStroops: expectedTotals.byPool[pool.id] ?? 0n,
+        anchorDay,
+        horizonDays,
+        rates,
+        history,
+        zScore,
+        depletionAlertDays,
+      });
+    });
+
+  let aggregateBalance = 0n;
+  for (const pool of pools) {
+    aggregateBalance += pool.fundedStroops - (input.spentByPool?.[pool.id] ?? pool.spentStroops);
+  }
+
+  const aggregate = buildPoolForecast({
+    poolId: "aggregate",
+    funderName: "All funders",
+    balanceStroops: aggregateBalance,
+    committedStroops: committedTotals.total,
+    expectedStroops: expectedTotals.total,
+    anchorDay,
+    horizonDays,
+    rates,
+    history,
+    zScore,
+    depletionAlertDays,
+  });
+
+  return {
+    asOf: new Date(asOfMs).toISOString(),
+    horizonDays,
+    conversionRate,
+    committedLiabilityStroops: committedTotals.total,
+    expectedLiabilityStroops: expectedTotals.total,
+    aggregate,
+    perPool,
+    backtest: backtestForecast(history, windowDays, backtestDays),
+  };
+}

@@ -16,6 +16,7 @@ export const ADMIN_PURPOSES = [
   "audit-explorer",
   "partner-api",
   "partner-webhooks",
+  "payout-short-link",
   "job-lease",
   "wallet-passes",
   "synthetic-monitor",

@@ -174,6 +174,7 @@ export default async function PublicCardPage({
             : card
         }
         authorizationKind="legacy"
+        signedAt={new Date().toISOString()}
         isOwner={isOwner}
         signedPhotoUrl={signedPhotoUrl}
       />

@@ -23,6 +23,7 @@ function sourceHtml(overrides: Record<string, unknown> = {}) {
       offlineAllowed: true,
       authorizationExpiresAt: "2026-09-01T00:00:00.000Z",
       recordUpdatedAt: "2026-08-20T00:00:00.000Z",
+      signedAt: "2026-08-21T00:00:00.000Z",
       trust: { state: "verified", updatedAt: "2026-08-20T00:00:00.000Z" },
       projection: {
         name: "Synthetic Patient",
@@ -169,6 +170,29 @@ describe("offline-cache-helpers", () => {
         "Current authorization and revocation cannot be checked offline",
       );
       expect(html).toContain("Synthetic Patient");
+    });
+
+    it("never extends validity when the clocks disagree (issue #1070)", async () => {
+      const cachedAt = "2026-08-21T00:00:00.000Z";
+      const start = Date.parse(cachedAt);
+      const perfAt = (ms: number) => ({ timeOrigin: ms, now: () => 0 });
+      const envelope = await createOfflineEnvelope(
+        sourceHtml({ authorizationExpiresAt: "2026-12-01T00:00:00.000Z" }),
+        cachedAt,
+        { perf: perfAt(start), wallNow: start },
+      );
+      const check = (wallMs: number, monotonicMs: number) =>
+        validateOfflineEnvelope(envelope, new Date(wallMs).toISOString(), {
+          perf: perfAt(monotonicMs),
+        });
+      const past = start + OFFLINE_MAX_AGE_MS + 1;
+      expect(await check(start + 1000, start + 1000)).toEqual({ valid: true, reason: null });
+      // Device clock wound back while real time moved on.
+      expect(await check(start + 1000, past)).toEqual({ valid: false, reason: "expired" });
+      // Monotonic reading lags the device clock.
+      expect(await check(past, start + 1000)).toEqual({ valid: false, reason: "expired" });
+      // Monotonic reading went backwards.
+      expect(await check(start + 1000, start - 1)).toEqual({ valid: false, reason: "expired" });
     });
 
     it("never stores special-category medications or conditions (issue #1043)", async () => {

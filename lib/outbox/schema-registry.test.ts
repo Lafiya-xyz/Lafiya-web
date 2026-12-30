@@ -41,6 +41,19 @@ const FIXTURES: Record<string, Record<number, Record<string, unknown>>> = {
       reason: "leaked_report",
     },
   },
+  "payout:payout_settled": {
+    1: {
+      schema_version: 1,
+      settlement_id: VALID_UUID,
+      transaction_hash: "b".repeat(64),
+      amount_usdc: "12.5",
+      amount_ngn: "20000.00",
+      fx_snapshot_id: VALID_UUID,
+      period_start: "2026-11-01T00:00:00Z",
+      period_end: "2026-11-30T00:00:00Z",
+      chw_pseudonymous_id: "c".repeat(64),
+    },
+  },
 };
 
 // ─── Registry completeness ───────────────────────────────────────────────────

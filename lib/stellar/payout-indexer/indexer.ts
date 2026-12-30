@@ -112,6 +112,15 @@ export interface IndexerBatchPayload {
 const MAX_ATTEMPTS = 5;
 const VISIBILITY_TIMEOUT_SECONDS = 60;
 
+/**
+ * Deterministic idempotency key for the `payout.settled` outbox event.
+ * Derived from the settlement/transaction identity so indexer replays and
+ * at-least-once queue deliveries never enqueue duplicate SMS receipts.
+ */
+export function payoutSettledIdempotencyKey(transactionHash: string, recordHash: string): string {
+  return `payout.settled:${transactionHash}:${recordHash}`;
+}
+
 export class PayoutIndexer {
   constructor(
     private readonly store: PayoutIndexerStore,
